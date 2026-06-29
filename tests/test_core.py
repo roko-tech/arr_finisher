@@ -1995,3 +1995,96 @@ class TestValidateConfigReturnCode:
         monkeypatch.setattr(f, "OMDB_API_KEY", "")
         monkeypatch.delenv("OMDB_API_KEY", raising=False)
         assert f.validate_config() == 1
+
+
+# ---------- Rating-as-Date-created (Explorer sort-by-rating) ----------
+
+class TestRatingDateStamp:
+    def test_parse_rating_value_variants(self):
+        assert f._parse_rating_value("2046 (2004) [IMDb 7.4]") == 7.4
+        assert f._parse_rating_value("Redline (2010) [MAL 8.3]") == 8.3
+        assert f._parse_rating_value("Reverse (2026) [MDL 7.5]") == 7.5
+        assert f._parse_rating_value("Whole (2024) [IMDb 8]") == 8.0
+
+    def test_parse_rating_value_no_suffix(self):
+        assert f._parse_rating_value("Forrest Gump (1994)") is None
+        assert f._parse_rating_value("Show [Season 1]") is None
+        assert f._parse_rating_value("") is None
+
+    def test_rating_to_datetime_monotonic(self):
+        # Higher rating must map to a later date — that's what makes the
+        # Date-created column sort by rating.
+        assert f._rating_to_datetime(8.8) > f._rating_to_datetime(7.4)
+        assert f._rating_to_datetime(10.0) > f._rating_to_datetime(0.0)
+
+    @pytest.mark.skipif(os.name != "nt", reason="creation time is Windows-only")
+    def test_set_creation_time_roundtrip(self, tmp_path):
+        from datetime import datetime, timezone
+        folder = tmp_path / "Movie (2020) [IMDb 7.7]"
+        folder.mkdir()
+        dt = f._rating_to_datetime(7.7)
+        assert f._set_creation_time(str(folder), dt) is True
+        got = os.path.getctime(str(folder))               # POSIX seconds, UTC-based
+        expected = dt.replace(tzinfo=timezone.utc).timestamp()
+        assert abs(got - expected) < 5                     # we treat dt as UTC
+
+    @pytest.mark.skipif(os.name != "nt", reason="creation time is Windows-only")
+    def test_stamp_rating_dates_orders_by_rating(self, tmp_path):
+        root = tmp_path / "Movies"
+        root.mkdir()
+        low = root / "Low (2001) [IMDb 6.0]"; low.mkdir()
+        high = root / "High (2002) [IMDb 9.0]"; high.mkdir()
+        plain = root / "Plain (2003)"; plain.mkdir()       # no rating -> skipped
+        assert f.stamp_rating_dates([f"{root}:radarr"]) == 0
+        # The whole point: highest-rated folder gets the latest Date created.
+        assert os.path.getctime(str(high)) > os.path.getctime(str(low))
+
+    def test_stamp_rating_dates_dry_run_no_write(self, tmp_path, monkeypatch):
+        root = tmp_path / "Movies"
+        root.mkdir()
+        m = root / "Foo (2001) [IMDb 6.0]"; m.mkdir()
+        monkeypatch.setattr(f, "DRY_RUN", True)
+        called = []
+        monkeypatch.setattr(f, "_set_creation_time", lambda *a, **k: called.append(a) or True)
+        assert f.stamp_rating_dates([f"{root}:radarr"]) == 0
+        assert called == []                                # dry run touches nothing
+
+    @pytest.mark.skipif(os.name != "nt", reason="creation time is Windows-only")
+    def test_daily_rating_change_restamps_date(self, staging, make_series, patch_providers, clear_env_vars):
+        """The nightly sweep renames a folder when its rating changes; the same
+        pass must re-stamp the creation date so it tracks the new rating."""
+        from datetime import timezone
+        folder = make_series("Reverse (2026) [IMDb 7.2]")
+        f._set_creation_time(folder, f._rating_to_datetime(7.2))   # prior stamp
+        patch_providers["mdl_rating"] = ("7.5", "MDL")
+        os.environ.update({
+            "Sonarr_Series_Id": "70", "Sonarr_Series_ImdbId": "tt70",
+            "Sonarr_Series_Title": "Reverse (2026)", "Sonarr_Series_Year": "2026",
+            "Sonarr_OriginalLanguage": "Korean",
+        })
+        f.process_sonarr(folder)
+        new_folder = os.path.join(staging, "Reverse (2026) [MDL 7.5]")
+        assert os.path.isdir(new_folder)
+        got = os.path.getctime(new_folder)
+        expected = f._rating_to_datetime(7.5).replace(tzinfo=timezone.utc).timestamp()
+        assert abs(got - expected) < 5                     # re-stamped to 7.5's date
+
+    @pytest.mark.skipif(os.name != "nt", reason="creation time is Windows-only")
+    def test_rollback_keeps_old_creation_date(self, staging, make_series, patch_providers, clear_env_vars):
+        """On a rolled-back rename (API rejects the path change) the folder keeps
+        its old name AND its old date — the stamp is gated on `committed`."""
+        from datetime import timezone
+        folder = make_series("Rollback Test (2025)")
+        f._set_creation_time(folder, f._rating_to_datetime(2.0))   # sentinel
+        patch_providers["mdl_rating"] = ("7.5", "MDL")
+        patch_providers["sonarr_put_ok"] = False                   # force rollback
+        os.environ.update({
+            "Sonarr_Series_Id": "71", "Sonarr_Series_ImdbId": "tt71",
+            "Sonarr_Series_Title": "Rollback Test (2025)", "Sonarr_Series_Year": "2025",
+            "Sonarr_OriginalLanguage": "Korean",
+        })
+        f.process_sonarr(folder)
+        assert os.path.isdir(folder)                               # reverted
+        got = os.path.getctime(folder)
+        sentinel = f._rating_to_datetime(2.0).replace(tzinfo=timezone.utc).timestamp()
+        assert abs(got - sentinel) < 5                             # date untouched

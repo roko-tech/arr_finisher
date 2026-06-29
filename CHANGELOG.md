@@ -5,6 +5,14 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
 ## Unreleased
 
 ### Added
+- **Sort the library by rating in Explorer.** Each title folder's rating is now
+  encoded into its NTFS *Date created* timestamp (higher rating → later date),
+  so sorting Explorer's Date-created column descending ranks the whole library
+  by rating — stock Explorer, no rename, no add-on. New imports are stamped
+  automatically (`ENABLE_RATING_DATE_SORT`, default on); `--stamp-dates`
+  backfills an existing library in one offline pass (reads ratings from folder
+  names, no API calls). Helpers: `_rating_to_datetime`, `_set_creation_time`
+  (ctypes `SetFileTime` on a directory handle), `_parse_rating_value`.
 - `--force` flag for manual mode (`--service` + `--path`): rewrite folder icon,
   shortcuts, and tooltip even when they're already up to date. Bypasses the
   idempotency skips that otherwise make a re-run of an unchanged folder a no-op.

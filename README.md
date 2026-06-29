@@ -216,6 +216,8 @@ python arr_finisher.py --sweep                                     # rating refr
 python arr_finisher.py --sweep --force-refresh                     # bypass the cache TTL and re-fetch every folder
 python arr_finisher.py --sweep --dry-run                           # preview without touching anything
 python arr_finisher.py --regenerate-shortcuts                      # rebuild every Links/ shortcut with current code
+python arr_finisher.py --stamp-dates                               # encode ratings into "Date created" so Explorer sorts by rating
+python arr_finisher.py --stamp-dates --dry-run                     # preview the date each folder would get
 python arr_finisher.py --service sonarr --path "D:\TV Shows\Foo"   # single folder (looks up env from Sonarr/Radarr)
 python arr_finisher.py --service radarr --path "E:\Movies\Foo" --force   # also rewrite icon/shortcuts/tooltip even if up to date
 python arr_finisher.py --clear-cache                               # wipe .rating_cache.json
@@ -249,6 +251,30 @@ python arr_finisher.py --verbose                                   # include DEB
 
 16 passed, 0 failed
 ```
+
+### Sort the library by rating in Explorer
+
+Explorer can't sort folders by an embedded rating — folders carry no "Rating"
+property, and the `[IMDb 8.8]` tag sits at the *end* of the name where the Name
+sort ignores it. But Explorer *can* sort by **Date created**, and that timestamp
+is writable. So arr_finisher encodes each folder's rating into its Date-created
+value (higher rating → later date). Set Explorer's view to **sort by Date
+created, descending**, and the whole library ranks by rating — stock Explorer,
+no rename, no add-on. The date is purely a sort key, not a real timestamp.
+
+New imports get stamped automatically (toggle `ENABLE_RATING_DATE_SORT`). To
+backfill an existing library in one offline pass — it reads the rating straight
+from the folder names, no API calls:
+
+```
+python arr_finisher.py --stamp-dates              # stamp every folder under the sweep roots
+python arr_finisher.py --stamp-dates --dry-run    # preview the date each folder would get
+python arr_finisher.py --stamp-dates --roots "E:\Movies:radarr"   # explicit root (service tag is ignored here)
+```
+
+Untagged folders (no rating suffix) are left untouched, so they keep their real
+creation date and surface at the very top when sorting descending — a handy
+"these still need a rating" bucket.
 
 ### Sweep roots
 

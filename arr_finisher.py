@@ -11,7 +11,7 @@ import json
 import logging
 import unicodedata
 import ctypes
-from datetime import datetime
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from urllib.parse import quote
 from contextlib import contextmanager
@@ -96,6 +96,11 @@ FORCE_REGENERATE_SHORTCUTS  = False  # When True, delete + recreate all shortcut
 FORCE_REBUILD               = False  # When True, rewrite icon/shortcuts/tooltip even if already up-to-date
 DRY_RUN                     = False  # When True, log intended actions but don't touch disk/APIs
 RATING_ONLY                 = False  # Sweep mode: refresh rating only, skip icon/shortcuts/tooltip
+ENABLE_RATING_DATE_SORT     = True   # Encode each folder's [SOURCE X.Y] rating into its NTFS
+                                     # "Date created" so Explorer's Date-created column sorts the
+                                     # library by rating (sort descending = highest first). The
+                                     # date is a sort key only, not a real timestamp. Backfill an
+                                     # existing library with `--stamp-dates`.
 
 # Sweep cache TTL (days). Overridable via ARR_FINISHER_RATING_CACHE_TTL_DAYS.
 try:
@@ -182,6 +187,10 @@ def _setup_logging():
         except Exception:
             pass
 
+    try:                                   # CJK/Korean/anime titles -> never choke the console
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     logger.addHandler(sh)
@@ -269,6 +278,61 @@ def _set_file_attrs(path, add=0, remove=0):
         if new == current:
             return True
         return bool(kernel32.SetFileAttributesW(str(path), new))
+    except Exception:
+        return False
+
+# ==========================
+# Rating-as-Date-created (Explorer sort-by-rating)
+# ==========================
+# Explorer can't sort folders by an embedded rating, but it CAN sort by "Date
+# created" — a writable NTFS timestamp. So we encode the rating into that
+# timestamp: higher rating -> later date. Sorting the Date-created column
+# descending then ranks the whole library by rating, in stock Explorer, with no
+# rename and no add-on. The date is a sort key, not a real timestamp.
+_RATING_DATE_BASE = datetime(1980, 1, 1)   # FAT/NTFS-safe floor; rating 0.0 maps here
+# 100ns ticks between the FILETIME epoch (1601-01-01) and the Unix epoch (1970-01-01).
+_FILETIME_UNIX_EPOCH = 116444736000000000
+
+def _rating_to_datetime(rating):
+    """Map a 0-10 rating to a date, monotonically increasing with the rating.
+    ~100 days per 0.1 point, so every distinct one-decimal rating lands on its
+    own day; the range stays a plausible ~1980-2007."""
+    return _RATING_DATE_BASE + timedelta(days=float(rating) * 1000.0)
+
+def _set_creation_time(path, dt):
+    """Best-effort: set a folder's NTFS creation time to dt (treated as UTC —
+    only the sort order matters, so the tz skew is irrelevant). Returns True on
+    success. No-op (False) off Windows."""
+    if os.name != "nt":
+        return False
+    FILE_WRITE_ATTRIBUTES      = 0x0100
+    FILE_SHARE_RWD             = 0x07          # READ | WRITE | DELETE
+    OPEN_EXISTING              = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000    # required to open a *directory* handle
+    INVALID_HANDLE             = ctypes.c_void_p(-1).value
+    try:
+        from ctypes import wintypes
+        ticks = int((dt - datetime(1970, 1, 1)).total_seconds() * 10_000_000) + _FILETIME_UNIX_EPOCH
+        ft = wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
+        k32 = ctypes.windll.kernel32
+        # restype/argtypes are mandatory here: a HANDLE is 64-bit and ctypes
+        # defaults to a 32-bit int return, which would truncate it on Win64.
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                    ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.SetFileTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                                    ctypes.c_void_p, ctypes.c_void_p]
+        k32.SetFileTime.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateFileW(str(path), FILE_WRITE_ATTRIBUTES, FILE_SHARE_RWD,
+                                 None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None)
+        if not handle or handle == INVALID_HANDLE:
+            return False
+        try:
+            return bool(k32.SetFileTime(handle, ctypes.byref(ft), None, None))
+        finally:
+            k32.CloseHandle(handle)
     except Exception:
         return False
 
@@ -1055,6 +1119,20 @@ def _strip_rating_suffix(name: str) -> str:
 
 def _has_rating_suffix(name: str) -> bool:
     return bool(_RATING_SUFFIX_RE.search(name or ''))
+
+# Capturing variant of _RATING_SUFFIX_RE — pulls the numeric rating back out of
+# a folder name so the date-stamp pass can run fully offline (from names alone).
+_RATING_VALUE_RE = re.compile(r'\s+\[(?:IMDb|MDL|MAL|TMDb|RT)\s*(\d+(?:\.\d+)?)\]$')
+
+def _parse_rating_value(name):
+    """Return the rating (float) embedded in a folder name's suffix, or None."""
+    m = _RATING_VALUE_RE.search(name or '')
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
 
 # Files arr_finisher itself generates inside a media folder. If a merge during
 # rename_folder finds one of these on both sides, the dest copy is the current
@@ -2097,6 +2175,21 @@ def _process(service, path, force_refresh=False):
         if rating != "N/A" and committed:
             _rating_cache_set(rating_key, rating, source)
 
+        # Encode the rating into the folder's creation date so Explorer's
+        # "Date created" column sorts the library by rating (see --stamp-dates).
+        # Gated on `committed` (same as the cache) so it only re-stamps when the
+        # rating actually lands on disk — a rolled-back rename keeps its old name
+        # AND its old date, staying consistent. Runs in both sweep and webhook
+        # modes; an NTFS rename preserves creation time, and the later
+        # icon/shortcut/tooltip writes only touch the folder's *modified* time,
+        # so the stamp set here survives until the rating next changes.
+        if (ENABLE_RATING_DATE_SORT and committed and not DRY_RUN
+                and rating not in ("N/A", "") and os.path.isdir(path)):
+            try:
+                _set_creation_time(path, _rating_to_datetime(rating))
+            except (TypeError, ValueError):
+                pass
+
         # Sweep mode stops here — webhook continues with icon/shortcuts/tooltip
         if RATING_ONLY:
             return
@@ -2445,6 +2538,53 @@ def sweep_library(roots=None, force_refresh=False):
     )
     return 1 if had_service_error else 0
 
+def stamp_rating_dates(roots=None):
+    """Walk library roots and stamp each title folder's "Date created" so it
+    encodes the folder's [SOURCE X.Y] rating — sort that Explorer column
+    descending to rank the library by rating. Fully offline: reads the rating
+    from the folder name; no Sonarr/Radarr or rating-provider calls."""
+    if roots is None:
+        roots = _default_sweep_roots()
+    elif isinstance(roots, list) and roots and isinstance(roots[0], str):
+        try:
+            roots = _parse_roots_arg(roots)
+        except ValueError as e:
+            log_err(str(e))
+            return 1
+    if not roots:
+        log_err("Stamp-dates: no roots configured. Set ARR_FINISHER_SWEEP_ROOTS, pass "
+                "--roots, or configure Sonarr/Radarr root folders so auto-discovery works.")
+        return 1
+
+    stamped = skipped = 0
+    for root, _service in roots:
+        if not os.path.isdir(root):
+            log(f"Stamp-dates: root not found, skipping: {root}")
+            continue
+        log(f"Stamp-dates: scanning {root}")
+        for entry in sorted(os.listdir(root)):
+            sub = os.path.join(root, entry)
+            if not os.path.isdir(sub) or entry.startswith("."):
+                continue
+            rating = _parse_rating_value(entry)
+            if rating is None:
+                skipped += 1
+                log_debug(f"Stamp-dates: no rating suffix, skipping {entry}")
+                continue
+            dt = _rating_to_datetime(rating)
+            if DRY_RUN:
+                log(f"[DRY RUN] Would stamp {entry} -> Date created {dt:%Y-%m-%d} (rating {rating})")
+                stamped += 1
+                continue
+            if _set_creation_time(sub, dt):
+                stamped += 1
+                log(f"Stamped {entry} -> Date created {dt:%Y-%m-%d} (rating {rating})")
+            else:
+                skipped += 1
+                log_err(f"Stamp-dates: could not set creation time on {entry}")
+    log(f"Stamp-dates complete: {stamped} stamped, {skipped} skipped")
+    return 0
+
 def regenerate_shortcuts(roots=None):
     """Walk library roots and rebuild every Links/ shortcut from current code.
     Useful after URL formats change (e.g. provider rebrand, new query params).
@@ -2637,6 +2777,11 @@ def main():
                         help="Walk library roots and rebuild every Links/ shortcut "
                              "from current code (useful when URL formats change). "
                              "Does NOT re-check ratings.")
+    parser.add_argument("--stamp-dates", action="store_true",
+                        help="Walk library roots and stamp each folder's 'Date created' "
+                             "to encode its rating, so Explorer's Date-created column "
+                             "sorts the library by rating. Offline — reads ratings from "
+                             "folder names; no API calls.")
     parser.add_argument("--roots", nargs="*",
                         help="Override sweep / regen roots as path:service pairs, "
                              "e.g. --roots 'D:\\TV Shows:sonarr' 'D:\\Movies:radarr'")
@@ -2691,6 +2836,10 @@ def main():
         return check_rollbacks()
     if args.validate:
         return validate_config()
+    if args.stamp_dates:
+        # Offline: reads ratings from folder names, so it runs before the
+        # service-config gate. Needs only roots (--roots / env / auto-discovery).
+        return stamp_rating_dates(args.roots or None)
 
     sonarr_event = os.environ.get("Sonarr_EventType", "").lower()
     radarr_event = os.environ.get("Radarr_EventType", "").lower()
