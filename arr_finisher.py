@@ -146,6 +146,12 @@ JIKAN_BASE_URL = _require_env("JIKAN_BASE_URL") or "https://api.jikan.moe/v4"
 # OpenSubtitles listings. Falls back to "ar" if unset for backward compat.
 SEARCH_LANGUAGE = (_require_env("SEARCH_LANGUAGE") or "ar").strip().lower()
 
+# Max length of the URL-encoded Twitter search query. The shortcut target is
+# `"https://x.com/search?q=<query>"` (~25 chars of wrapper); WScript.Shell
+# silently truncates a .lnk's Arguments at ~1023 chars, so keep the query well
+# under that. create_shortcuts drops trailing alt-title terms to stay within it.
+_TWITTER_QUERY_MAX = 950
+
 # --- SubDL Configuration ---
 SUBDL_API_KEY = _require_env("SUBDL_API_KEY")
 
@@ -762,6 +768,40 @@ def get_imdb_rating_from_graphql(imdb_id: str) -> str:
         log_err(f"IMDb GraphQL request failed: {_redact(e)}")
         return "N/A"
 
+# IMDb's "Original title" (e.g. "Yomi no Tsugai" for "Daemons of the Shadow
+# Realm") — a clean single romaji original, available for ~every anime via the
+# same GraphQL endpoint as the rating. Used to widen the Twitter search.
+_IMDB_ORIGINAL_TITLE_QUERY = (
+    "query O($id: ID!) { title(id: $id) { "
+    "titleText { text } originalTitleText { text } } }"
+)
+
+def get_imdb_original_title(imdb_id):
+    """Return IMDb's 'Original title' for a title id, or '' when unavailable or
+    identical to the display title (which would add nothing, e.g. Naruto).
+    Best-effort — returns '' on any error."""
+    if not imdb_id:
+        return ""
+    try:
+        r = http().post(
+            _IMDB_GRAPHQL_URL,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/graphql+json, application/json",
+            },
+            json={"query": _IMDB_ORIGINAL_TITLE_QUERY, "variables": {"id": imdb_id}},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return ""
+        t = ((r.json() or {}).get("data") or {}).get("title") or {}
+        orig = ((t.get("originalTitleText") or {}).get("text") or "").strip()
+        disp = ((t.get("titleText") or {}).get("text") or "").strip()
+        return orig if orig and orig.lower() != disp.lower() else ""
+    except (requests.RequestException, ValueError, TypeError) as e:
+        log_err(f"IMDb original-title request failed: {_redact(e)}")
+        return ""
+
 def _title_similarity(a, b):
     """Normalized-edit-distance similarity in [0, 1]."""
     from difflib import SequenceMatcher
@@ -772,6 +812,10 @@ def _title_similarity(a, b):
 # search URL. Keyed by (title-without-year, year).
 _mdl_url_cache = {}
 _mal_url_cache = {}
+# get_mal_rating also caches the anime's original (romaji) title here — e.g.
+# "Yomi no Tsugai" for "Daemons of the Shadow Realm" — so the Twitter shortcut
+# can search for both the English and the original title. Same key.
+_mal_title_cache = {}
 
 def _provider_cache_key(title, year):
     clean = re.sub(r'\s*\(\d{4}\)\s*$', '', (title or '')).strip().lower()
@@ -1057,6 +1101,14 @@ def get_mal_rating(title, year=None):
             mal_url = f"https://myanimelist.net/anime/{best['mal_id']}"
         if mal_url:
             _mal_url_cache[_provider_cache_key(title, year)] = mal_url
+
+        # Cache the original (romaji) title — jikan's `title`, e.g.
+        # "Yomi no Tsugai" — so the Twitter shortcut can search for the original
+        # alongside the English title. This is MAL's default title (what IMDb
+        # shows as "Original title"), NOT the native Japanese script.
+        orig_title = (best.get("title") or "").strip()
+        if orig_title:
+            _mal_title_cache[_provider_cache_key(title, year)] = orig_title
 
         return (f"{val:.1f}", "MAL")
     except ProviderUnavailable:
@@ -1603,7 +1655,83 @@ def _write_lnk(path, target, name):
 # ==========================
 # Shortcuts creator
 # ==========================
-def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_korean=False, is_anime=False, year=None):
+def _series_wide_alt_titles(series):
+    """Extract a Sonarr series' *series-wide* alternate titles for the Twitter
+    search — the romaji original ("Sousou no Frieren") plus any localized names.
+
+    Sonarr's `alternateTitles` is primarily a scene-matching aid: most entries
+    are per-season scene names (e.g. "Boku no Hero Academia S4") pinned via a
+    positive `sceneSeasonNumber`/`seasonNumber`. We keep only the series-wide
+    entries (both numbers absent or -1), which is what Sonarr's UI shows as
+    "Alternate Titles". The main title is excluded; results are deduped
+    case-insensitively with order preserved."""
+    if not series:
+        return []
+    main = (series.get("title") or "").strip().lower()
+    out, seen = [], set()
+    for a in (series.get("alternateTitles") or []):
+        sn = a.get("seasonNumber")
+        ssn = a.get("sceneSeasonNumber")
+        if sn not in (None, -1) or ssn not in (None, -1):
+            continue  # pinned to a specific season → scene name, not a real alt
+        t = (a.get("title") or "").strip()
+        k = t.lower()
+        if not t or k == main or k in seen:
+            continue
+        seen.add(k)
+        out.append(t)
+    return out
+
+def _fetch_sonarr_alt_titles(series_id):
+    """Fetch a Sonarr series by id and return its series-wide alternate titles.
+    Best-effort — returns [] on missing id or any error (the Twitter shortcut
+    then falls back to the Jikan romaji, or the English title alone)."""
+    if not series_id:
+        return []
+    try:
+        r = http().get(f"{SONARR_API_URL}/api/v3/series/{int(series_id)}",
+                       headers={"X-Api-Key": SONARR_API_KEY}, timeout=10)
+        if r.status_code != 200:
+            return []
+        return _series_wide_alt_titles(r.json() or {})
+    except Exception as e:
+        log_debug(f"Sonarr alt-title fetch failed for {series_id}: {_redact(e)}")
+        return []
+
+# IMDb (and occasionally Sonarr, e.g. Orb's "Chi Chikyû no Undô ni Tsuite")
+# romanize Japanese long vowels with circumflexes (â ê î ô û); anime fans type
+# the plain wapuro form. Expand so the Twitter search uses e.g. "Sousou no
+# Furiiren" / "Koukaku Kidoutai", never "Sôsô no Furîren" / "Kôkaku Kidôtai".
+_CIRCUMFLEX_EXPANSION = {
+    ord('â'): 'aa', ord('î'): 'ii', ord('û'): 'uu', ord('ê'): 'ei', ord('ô'): 'ou',
+    ord('Â'): 'Aa', ord('Î'): 'Ii', ord('Û'): 'Uu', ord('Ê'): 'Ei', ord('Ô'): 'Ou',
+}
+
+def _normalize_romaji(s):
+    """Expand circumflex long-vowel romanization to the plain wapuro form."""
+    return s.translate(_CIRCUMFLEX_EXPANSION) if s else s
+
+def _anime_alt_titles(sonarr_alts, imdb_id):
+    """Original/alternate titles for the anime Twitter search, in priority order:
+    Sonarr's series-wide alternate titles (the clean wapuro romanization) when it
+    has any; otherwise IMDb's "Original title" (covers Sonarr's ~35% misses).
+    IMDb is a fallback, not a union — when Sonarr already carries the title we
+    don't also add IMDb's circumflex-romanized variant. Deduped
+    case-insensitively; Jikan stays a last-resort in create_shortcuts."""
+    alts = [t.strip() for t in (sonarr_alts or []) if (t or "").strip()]
+    if not alts:
+        imdb_orig = (get_imdb_original_title(imdb_id) or "").strip()
+        if imdb_orig:
+            alts = [imdb_orig]
+    out, seen = [], set()
+    for t in alts:
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(t)
+    return out
+
+def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_korean=False, is_anime=False, year=None, alt_titles=None):
     if not ENABLE_CREATE_SHORTCUTS:
         return
 
@@ -1643,12 +1771,39 @@ def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_k
 
     if ENABLE_SHORTCUT_TWITTER and title:
         try:
-            # Twitter allows non-ASCII hashtags — strip year + non-letter chars
-            # but preserve Unicode letters (Korean, Japanese, Arabic, …).
-            hashtag_tag = re.sub(r'\s*\(\d{4}\)$', '', title).strip()
-            hashtag_tag = ''.join(ch for ch in hashtag_tag if ch.isalpha())
-            clean_title = re.sub(r'\s*\(\d{4}\)$', '', title).strip()
-            if hashtag_tag or clean_title:
+            # Titles to search for: the primary (English/folder) title, plus the
+            # original/alternate titles for anime — e.g. "Yomi no Tsugai" — so the
+            # search also catches tweets that reference the show by its original
+            # name. For anime, `alt_titles` holds Sonarr's series-wide alternate
+            # titles (already fetched, works offline); when Sonarr has none, fall
+            # back to the Jikan romaji title cached during the rating lookup.
+            extra_titles = list(alt_titles or [])
+            if is_anime and not extra_titles:
+                orig = _mal_title_cache.get(_provider_cache_key(title, year))
+                if orig:
+                    extra_titles.append(orig)
+            search_titles = [title, *extra_titles]
+
+            # For each title build a hashtag (Twitter allows non-ASCII hashtags —
+            # keep Unicode letters, drop the year and separators) and an
+            # exact-phrase term. Dedup so an original title identical to the
+            # English one — or a repeat — doesn't double up the query.
+            parts = []
+            seen = set()
+            for t in search_titles:
+                clean_title = re.sub(r'\s*\(\d{4}\)$', '', t).strip()
+                # Expand circumflex long-vowel romanization from any source
+                # (IMDb, or the odd Sonarr entry) to the plain wapuro form.
+                clean_title = _normalize_romaji(clean_title)
+                if not clean_title:
+                    continue
+                hashtag_tag = ''.join(ch for ch in clean_title if ch.isalpha())
+                for term in (f"#{hashtag_tag}" if hashtag_tag else None, f'"{clean_title}"'):
+                    if term and term not in seen:
+                        seen.add(term)
+                        parts.append(term)
+
+            if parts:
                 # One-time migration: old versions used a Twitter.vbs wrapper to
                 # open two tabs. Delete it + the stale .lnk so the next create
                 # points at the new single-URL format.
@@ -1659,17 +1814,28 @@ def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_k
                         try: os.remove(p)
                         except Exception: pass
 
-                # Single URL uses Twitter's OR operator to combine hashtag +
-                # exact-phrase search, filtered to SEARCH_LANGUAGE. The OR
-                # clause is parenthesized so `lang:` applies to the whole
+                # Single URL uses Twitter's OR operator to combine every
+                # hashtag + exact-phrase term, filtered to SEARCH_LANGUAGE. The
+                # OR clause is parenthesized so `lang:` applies to the whole
                 # alternation, not just the last term.
-                parts = []
-                if hashtag_tag:
-                    parts.append(f"#{hashtag_tag}")
-                if clean_title:
-                    parts.append(f'"{clean_title}"')
-                or_clause = f"({' OR '.join(parts)})" if len(parts) > 1 else parts[0]
-                twitter_query = quote(f"{or_clause} lang:{SEARCH_LANGUAGE}")
+                def _build_query(terms):
+                    oc = f"({' OR '.join(terms)})" if len(terms) > 1 else terms[0]
+                    return quote(f"{oc} lang:{SEARCH_LANGUAGE}")
+
+                # Cap the encoded query so the final .lnk target stays under
+                # WScript.Shell's ~1023-char Arguments limit (it truncates
+                # silently, which would sever the closing paren + lang filter).
+                # CJK titles URL-encode to 9 chars each, so an alias-rich anime
+                # can blow past it — drop trailing alt-title terms until it fits,
+                # always keeping the primary title's terms (they come first).
+                dropped = 0
+                while len(parts) > 1 and len(_build_query(parts)) > _TWITTER_QUERY_MAX:
+                    parts.pop()
+                    dropped += 1
+                if dropped:
+                    log_warn(f"Twitter query too long for {title!r}; dropped "
+                             f"{dropped} trailing alt-title term(s) to fit the URL limit")
+                twitter_query = _build_query(parts)
                 make_link("Twitter", f"https://x.com/search?q={twitter_query}")
         except Exception as e:
             log_err(f"Failed creating Twitter shortcut: {e}")
@@ -2199,8 +2365,18 @@ def _process(service, path, force_refresh=False):
             return
         if ENABLE_CREATE_FOLDER_ICON: create_folder_icon(path)
         if ENABLE_CREATE_SHORTCUTS:
+            # For anime, feed the show's original/alternate titles into the
+            # Twitter search: Sonarr's series-wide alternate titles (Sonarr series
+            # only — Radarr's alternateTitles is an unusable TMDB locale dump) plus
+            # IMDb's "Original title". Jikan romaji stays a fallback inside
+            # create_shortcuts for the rare title neither covers.
+            alt_titles = None
+            if is_anime and ENABLE_SHORTCUT_TWITTER:
+                sonarr_alts = _fetch_sonarr_alt_titles(obj_id) if service == "sonarr" else []
+                alt_titles = _anime_alt_titles(sonarr_alts, imdb)
             create_shortcuts(service, path, imdb, other_id, title,
-                             is_korean=is_korean, is_anime=is_anime, year=year)
+                             is_korean=is_korean, is_anime=is_anime, year=year,
+                             alt_titles=alt_titles)
         # Tooltip: "Plot... — [SOURCE X.X]" — shown on folder hover in Explorer.
         # Skip on provider outage: the existing tooltip (if any) likely has the
         # correct rating; rewriting it without the rating part would be a
@@ -2585,10 +2761,28 @@ def stamp_rating_dates(roots=None):
     log(f"Stamp-dates complete: {stamped} stamped, {skipped} skipped")
     return 0
 
+def _prefetch_anime_original_title(is_anime, title, year):
+    """Populate `_mal_title_cache` via one Jikan lookup so a regenerated Twitter
+    shortcut can include the anime's original (romaji) title. The webhook path
+    fills this cache during the rating lookup; regenerate skips ratings, so do
+    the single lookup here. Best-effort — a provider outage or a low-confidence
+    match just leaves the original title out of the shortcut. The rating result
+    is discarded; nothing on disk is renamed or re-stamped."""
+    if not (is_anime and ENABLE_SHORTCUT_TWITTER):
+        return
+    if _mal_title_cache.get(_provider_cache_key(title, year)):
+        return  # already resolved this run
+    try:
+        get_mal_rating(title, year)
+    except ProviderUnavailable:
+        pass
+
 def regenerate_shortcuts(roots=None):
     """Walk library roots and rebuild every Links/ shortcut from current code.
     Useful after URL formats change (e.g. provider rebrand, new query params).
-    Does NOT re-check ratings, icons, or tooltips."""
+    Does NOT re-check ratings, icons, or tooltips — except a lightweight Jikan
+    lookup for anime to resolve the original title for the Twitter shortcut
+    (the rating itself is discarded, so folder names/dates are untouched)."""
     if roots is None:
         roots = _default_sweep_roots()
     elif isinstance(roots, list) and roots and isinstance(roots[0], str):
@@ -2635,8 +2829,16 @@ def regenerate_shortcuts(roots=None):
                         is_korean = (not is_anime) and is_korean_sonarr_series(sid) if need_korean else False
                         is_anime, is_korean = _apply_content_class_tiebreaker(
                             "sonarr", sid, sub, is_anime, is_korean, need_anime, need_korean)
+                        # Twitter search titles for anime: Sonarr's series-wide
+                        # alternate titles (already in `obj`, no re-fetch) + IMDb's
+                        # "Original title"; Jikan only when neither yields anything.
+                        alt_titles = (_anime_alt_titles(_series_wide_alt_titles(obj), imdb_id)
+                                      if is_anime and ENABLE_SHORTCUT_TWITTER else None)
+                        if is_anime and not alt_titles:
+                            _prefetch_anime_original_title(is_anime, title, year)
                         create_shortcuts("sonarr", sub, imdb_id, tvdb_id, title,
-                                         is_korean=is_korean, is_anime=is_anime, year=year)
+                                         is_korean=is_korean, is_anime=is_anime, year=year,
+                                         alt_titles=alt_titles)
                     else:
                         mid = obj.get("id")
                         tmdb_id = obj.get("tmdbId") or ""
@@ -2644,8 +2846,15 @@ def regenerate_shortcuts(roots=None):
                         is_korean = (not is_anime) and is_korean_radarr_movie(mid) if need_korean else False
                         is_anime, is_korean = _apply_content_class_tiebreaker(
                             "radarr", mid, sub, is_anime, is_korean, need_anime, need_korean)
+                        # Radarr anime: no Sonarr alts (movie), but IMDb still has
+                        # an "Original title"; Jikan only when IMDb yields nothing.
+                        alt_titles = (_anime_alt_titles([], imdb_id)
+                                      if is_anime and ENABLE_SHORTCUT_TWITTER else None)
+                        if is_anime and not alt_titles:
+                            _prefetch_anime_original_title(is_anime, title, year)
                         create_shortcuts("radarr", sub, imdb_id, tmdb_id, title,
-                                         is_korean=is_korean, is_anime=is_anime, year=year)
+                                         is_korean=is_korean, is_anime=is_anime, year=year,
+                                         alt_titles=alt_titles)
                     processed += 1
                 except ServiceUnavailable as e:
                     log_err(f"Regen: {service} unreachable, skipping rest of {root}: {_redact(e)}")

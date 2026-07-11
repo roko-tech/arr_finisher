@@ -59,8 +59,14 @@ def patch_providers(monkeypatch):
         "omdb_plot": "",
         "sonarr_put_ok": True,
         "radarr_put_ok": True,
+        "sonarr_alt_titles": [],
+        "imdb_original_title": "",
     }
     monkeypatch.setattr(f, "get_imdb_rating",       lambda imdb_id: patches["imdb_rating"])
+    # Stub the Sonarr alt-title fetch + IMDb original-title fetch — tests never
+    # hit the real APIs.
+    monkeypatch.setattr(f, "_fetch_sonarr_alt_titles", lambda series_id: list(patches["sonarr_alt_titles"]))
+    monkeypatch.setattr(f, "get_imdb_original_title", lambda imdb_id: patches["imdb_original_title"])
     monkeypatch.setattr(f, "get_mdl_rating",        lambda title, year=None: patches["mdl_rating"])
     monkeypatch.setattr(f, "get_mal_rating",        lambda title, year=None: patches["mal_rating"])
     monkeypatch.setattr(f, "get_subdl_web_url",     lambda *a, **kw: patches["subdl_url"])

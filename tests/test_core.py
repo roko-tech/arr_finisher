@@ -382,6 +382,141 @@ class TestDirectLinks:
             pythoncom.CoUninitialize()
             f._mal_url_cache.clear()
 
+    def _read_twitter_args(self, folder_with_suffix):
+        import win32com.client, pythoncom
+        from urllib.parse import unquote
+        pythoncom.CoInitialize()
+        try:
+            lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(
+                os.path.join(folder_with_suffix, "Links", "Twitter.lnk"))
+            return unquote(lnk.Arguments)
+        finally:
+            pythoncom.CoUninitialize()
+
+    def test_twitter_uses_sonarr_alt_titles(self, staging, make_series, patch_providers):
+        """Primary source: Sonarr's series-wide alternate titles. When present,
+        they're used and the Jikan romaji fallback is NOT consulted."""
+        folder = make_series("Daemons of the Shadow Realm (2026)")
+        patch_providers["mal_rating"] = ("7.9", "MAL")
+        patch_providers["sonarr_alt_titles"] = ["Yomi no Tsugai", "Espíritus del Inframundo"]
+        # Seed a DIFFERENT Jikan title — it must be ignored because Sonarr has alts.
+        f._mal_title_cache[("daemons of the shadow realm", "2026")] = "SHOULD_NOT_APPEAR"
+        os.environ.update({
+            "Sonarr_Series_Id": "2", "Sonarr_Series_ImdbId": "tt2",
+            "Sonarr_Series_Title": "Daemons of the Shadow Realm (2026)",
+            "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
+        })
+        try:
+            f.process_sonarr(folder)
+            args = self._read_twitter_args(folder + " [MAL 7.9]")
+            assert '"Daemons of the Shadow Realm"' in args and "#DaemonsoftheShadowRealm" in args
+            assert '"Yomi no Tsugai"' in args and "#YominoTsugai" in args
+            assert '"Espíritus del Inframundo"' in args
+            assert "SHOULD_NOT_APPEAR" not in args  # Jikan fallback not used
+            assert " OR " in args and "lang:" in args
+        finally:
+            f._mal_title_cache.clear()
+
+    def test_twitter_falls_back_to_jikan_when_no_sonarr_alts(self, staging, make_series, patch_providers):
+        """Fallback source: when Sonarr has no series-wide alt titles, use the
+        Jikan romaji title cached during the rating lookup."""
+        folder = make_series("Daemons of the Shadow Realm (2026)")
+        patch_providers["mal_rating"] = ("7.9", "MAL")
+        patch_providers["sonarr_alt_titles"] = []  # Sonarr has none
+        f._mal_title_cache[("daemons of the shadow realm", "2026")] = "Yomi no Tsugai"
+        os.environ.update({
+            "Sonarr_Series_Id": "2", "Sonarr_Series_ImdbId": "tt2",
+            "Sonarr_Series_Title": "Daemons of the Shadow Realm (2026)",
+            "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
+        })
+        try:
+            f.process_sonarr(folder)
+            args = self._read_twitter_args(folder + " [MAL 7.9]")
+            assert "#YominoTsugai" in args and '"Yomi no Tsugai"' in args
+            assert " OR " in args and "lang:" in args
+        finally:
+            f._mal_title_cache.clear()
+
+    def test_twitter_imdb_fallback_normalizes_circumflex(self, staging, make_series, patch_providers):
+        """When Sonarr has no alt title, IMDb's 'Original title' is used — with
+        its circumflex long-vowel romanization expanded to the plain wapuro form
+        (no circumflex in the search)."""
+        folder = make_series("Ghost Anime (2026)")
+        patch_providers["mal_rating"] = ("8.5", "MAL")
+        patch_providers["sonarr_alt_titles"] = []                  # Sonarr miss
+        patch_providers["imdb_original_title"] = "Kôkaku Kidôtai"  # IMDb circumflex
+        os.environ.update({
+            "Sonarr_Series_Id": "9", "Sonarr_Series_ImdbId": "tt9",
+            "Sonarr_Series_Title": "Ghost Anime (2026)",
+            "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
+        })
+        f.process_sonarr(folder)
+        args = self._read_twitter_args(folder + " [MAL 8.5]")
+        assert '"Koukaku Kidoutai"' in args and "#KoukakuKidoutai" in args
+        assert "ô" not in args and "Kôkaku" not in args           # no circumflex
+
+    def test_twitter_prefers_sonarr_over_imdb(self, staging, make_series, patch_providers):
+        """IMDb is a fallback, not a union: when Sonarr has the alt title, IMDb's
+        circumflex variant is NOT added (user wants the clean Sonarr form only)."""
+        folder = make_series("Ghost in the Shell (2026)")
+        patch_providers["mal_rating"] = ("7.4", "MAL")
+        patch_providers["sonarr_alt_titles"] = ["Koukaku Kidoutai"]   # clean form
+        patch_providers["imdb_original_title"] = "Kôkaku Kidôtai"     # must be ignored
+        os.environ.update({
+            "Sonarr_Series_Id": "8", "Sonarr_Series_ImdbId": "tt8",
+            "Sonarr_Series_Title": "Ghost in the Shell (2026)",
+            "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
+        })
+        f.process_sonarr(folder)
+        args = self._read_twitter_args(folder + " [MAL 7.4]")
+        assert '"Koukaku Kidoutai"' in args
+        assert "ô" not in args and "Kôkaku" not in args           # IMDb variant absent
+
+    def test_twitter_non_anime_single_title_unchanged(self, staging, make_series, patch_providers):
+        """Regression guard: a non-anime folder gets the plain single-title query,
+        with NO alt titles / IMDb / Jikan lookup mixed in."""
+        folder = make_series("Regular Show (2020)")
+        patch_providers["imdb_rating"] = "8.4"
+        # These must never surface for non-anime, even if the stubs return them.
+        patch_providers["sonarr_alt_titles"] = ["SHOULD_NOT_APPEAR"]
+        patch_providers["imdb_original_title"] = "ALSO_NOT_APPEAR"
+        os.environ.update({
+            "Sonarr_Series_Id": "5", "Sonarr_Series_ImdbId": "tt5",
+            "Sonarr_Series_Title": "Regular Show (2020)", "Sonarr_Series_Year": "2020",
+        })
+        f.process_sonarr(folder)
+        args = self._read_twitter_args(folder + " [IMDb 8.4]")
+        assert '(#RegularShow OR "Regular Show") lang:' in args
+        assert "SHOULD_NOT_APPEAR" not in args and "ALSO_NOT_APPEAR" not in args
+
+    def test_twitter_query_length_capped(self, staging, make_series, patch_providers):
+        """An alias-rich anime must not overflow WScript's ~1023-char Arguments
+        limit — trailing terms are dropped and the query stays well-formed."""
+        from urllib.parse import unquote
+        folder = make_series("Overloaded Anime (2026)")
+        patch_providers["mal_rating"] = ("8.0", "MAL")
+        # 20 long CJK titles — each URL-encodes to ~9 chars/char, way over the cap.
+        patch_providers["sonarr_alt_titles"] = [f"とても長いタイトルその{i}番目のシリーズの名前" for i in range(20)]
+        os.environ.update({
+            "Sonarr_Series_Id": "7", "Sonarr_Series_ImdbId": "tt7",
+            "Sonarr_Series_Title": "Overloaded Anime (2026)",
+            "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
+        })
+        f.process_sonarr(folder)
+        import win32com.client, pythoncom
+        pythoncom.CoInitialize()
+        try:
+            lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(
+                os.path.join(folder + " [MAL 8.0]", "Links", "Twitter.lnk"))
+            raw = lnk.Arguments
+            assert len(raw) <= 1023            # would be silently truncated above this
+            dec = unquote(raw)
+            assert dec.count("(") == dec.count(")")           # not severed mid-clause
+            assert '"Overloaded Anime"' in dec                 # primary title kept
+            assert dec.rstrip('"').endswith(f"lang:{f.SEARCH_LANGUAGE}")  # filter intact
+        finally:
+            pythoncom.CoUninitialize()
+
     def test_falls_back_to_search_when_uncached(self, staging, make_series, patch_providers):
         folder = make_series("Unknown Korean (2025)")
         patch_providers["mdl_rating"] = ("7.0", "MDL")
@@ -403,6 +538,75 @@ class TestDirectLinks:
             assert "search?" in lnk.Arguments
         finally:
             pythoncom.CoUninitialize()
+
+
+# ---------- Sonarr series-wide alternate titles (Twitter search source) ----------
+
+class TestSeriesWideAltTitles:
+    def test_keeps_series_wide_drops_scene_names(self):
+        # Real-ish Sonarr shape: series-wide entries (seasonNumber/sceneSeasonNumber
+        # -1 or absent) are kept; per-season scene names are dropped.
+        series = {"title": "My Hero Academia", "alternateTitles": [
+            {"title": "Boku no Hero Academia", "sceneSeasonNumber": -1},
+            {"title": "My Hero Academia S4", "sceneSeasonNumber": 4},
+            {"title": "Boku no Hero Academia S3", "sceneSeasonNumber": 3},
+        ]}
+        assert f._series_wide_alt_titles(series) == ["Boku no Hero Academia"]
+
+    def test_excludes_main_title_and_dedupes(self):
+        series = {"title": "Bleach", "alternateTitles": [
+            {"title": "Bleach", "seasonNumber": -1},          # == main -> drop
+            {"title": "BLEACH", "seasonNumber": -1},          # dup (casefold) -> drop
+            {"title": "Bleach TYBW", "seasonNumber": -1},
+        ]}
+        assert f._series_wide_alt_titles(series) == ["Bleach TYBW"]
+
+    def test_keeps_localized_and_romaji_together(self):
+        series = {"title": "Daemons of the Shadow Realm", "alternateTitles": [
+            {"title": "Yomi no Tsugai", "sceneSeasonNumber": -1},
+            {"title": "Espíritus del Inframundo", "sceneSeasonNumber": -1},
+        ]}
+        assert f._series_wide_alt_titles(series) == ["Yomi no Tsugai", "Espíritus del Inframundo"]
+
+    def test_empty_and_missing(self):
+        assert f._series_wide_alt_titles(None) == []
+        assert f._series_wide_alt_titles({"title": "X"}) == []
+        assert f._series_wide_alt_titles({"title": "X", "alternateTitles": []}) == []
+
+
+class TestAnimeAltTitles:
+    def test_sonarr_present_imdb_not_consulted(self, monkeypatch):
+        called = []
+        monkeypatch.setattr(f, "get_imdb_original_title",
+                            lambda imdb_id: (called.append(imdb_id), "Sôsô no Furîren")[1])
+        out = f._anime_alt_titles(["Sousou no Frieren"], "tt1")
+        assert out == ["Sousou no Frieren"]        # IMDb variant NOT added
+        assert called == []                        # and not even fetched
+
+    def test_imdb_used_when_sonarr_empty(self, monkeypatch):
+        monkeypatch.setattr(f, "get_imdb_original_title", lambda imdb_id: "Yomi no Tsugai")
+        assert f._anime_alt_titles([], "tt1") == ["Yomi no Tsugai"]
+
+    def test_sonarr_deduped_case_insensitive(self, monkeypatch):
+        monkeypatch.setattr(f, "get_imdb_original_title", lambda imdb_id: "x")
+        out = f._anime_alt_titles(["Bleach", "BLEACH", "Bleach TYBW"], "tt1")
+        assert out == ["Bleach", "Bleach TYBW"]
+
+    def test_empty_when_neither(self, monkeypatch):
+        monkeypatch.setattr(f, "get_imdb_original_title", lambda imdb_id: "")
+        assert f._anime_alt_titles([], "tt1") == []
+        assert f._anime_alt_titles(None, "") == []
+
+
+class TestNormalizeRomaji:
+    def test_expands_circumflex_long_vowels(self):
+        assert f._normalize_romaji("Sôsô no Furîren") == "Sousou no Furiiren"
+        assert f._normalize_romaji("Kôkaku Kidôtai") == "Koukaku Kidoutai"
+
+    def test_leaves_plain_and_non_circumflex_accents(self):
+        assert f._normalize_romaji("Sousou no Frieren") == "Sousou no Frieren"
+        assert f._normalize_romaji("Espíritus del Inframundo") == "Espíritus del Inframundo"
+        assert f._normalize_romaji("") == ""
 
 
 # ---------- Dry-run mode (#6) ----------

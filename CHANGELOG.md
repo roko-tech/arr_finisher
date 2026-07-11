@@ -5,6 +5,34 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
 ## Unreleased
 
 ### Added
+- **Twitter shortcut searches an anime's original/alternate titles too.** For
+  anime, the `Twitter.lnk` search now covers the English/folder title *plus* the
+  show's original and alternate titles — e.g. *Koukaku Kidoutai* for *Ghost in
+  the Shell*, *Yomi no Tsugai* for *Daemons of the Shadow Realm* — each as a
+  hashtag and an exact phrase, OR'd together (still filtered to
+  `SEARCH_LANGUAGE`), so it also catches tweets that reference the show by its
+  original name. Sources, in priority order (the first that has anything wins):
+  1. **Sonarr's series-wide alternate titles** (`_series_wide_alt_titles` /
+     `_fetch_sonarr_alt_titles`) — already fetched, no extra provider call, works
+     on empty folders, and uses the plain wapuro romanization. Only *series-wide*
+     entries are kept (both `seasonNumber`/`sceneSeasonNumber` absent or -1);
+     per-season scene names (e.g. "Boku no Hero Academia S4") are filtered out,
+     and the main title is excluded/deduped.
+  2. **IMDb's "Original title"** (`get_imdb_original_title`) — a clean single
+     romaji original from the same GraphQL endpoint as the rating; used only when
+     Sonarr has no series-wide alt title (~35% of anime: Chainsaw Man, JJK,
+     Naruto). A *fallback*, not a union — so Sonarr's clean spelling isn't
+     doubled up with IMDb's circumflex variant. Skipped when == the display title.
+  3. **Jikan romaji `title`** (`_mal_title_cache`) — last-resort, only when
+     neither Sonarr nor IMDb yields anything.
+  Circumflex long-vowel romanization (IMDb's, or the odd Sonarr entry like Orb's
+  *Chi Chikyû no Undô ni Tsuite*) is expanded to the plain wapuro form fans type
+  (`_normalize_romaji`: *Kôkaku Kidôtai* → *Koukaku Kidoutai*). Radarr movies are
+  excluded from the Sonarr source (Radarr's `alternateTitles` is a full TMDB
+  locale dump) but still get IMDb's original title + Jikan fallback. Non-anime
+  titles are unchanged. The query is length-capped (`_TWITTER_QUERY_MAX`):
+  trailing alt-title terms are dropped (keeping the primary title) so the `.lnk`
+  target never exceeds WScript.Shell's ~1023-char Arguments limit.
 - **Sort the library by rating in Explorer.** Each title folder's rating is now
   encoded into its NTFS *Date created* timestamp (higher rating → later date),
   so sorting Explorer's Date-created column descending ranks the whole library
