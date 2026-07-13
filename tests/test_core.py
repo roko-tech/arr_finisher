@@ -48,14 +48,14 @@ class TestProviderUnavailable:
     that rebadged 13 anime folders during a Jikan outage."""
 
     def test_mal_provider_unavailable_propagates(self, monkeypatch):
-        def boom(title, year=None):
+        def boom(title, year=None, **kw):
             raise f.ProviderUnavailable("Jikan returned 504")
         monkeypatch.setattr(f, "get_mal_rating", boom)
         with pytest.raises(f.ProviderUnavailable):
             f.get_rating_for_title("tt1", "Frieren", "2023", is_anime=True)
 
     def test_mdl_provider_unavailable_propagates(self, monkeypatch):
-        def boom(title, year=None):
+        def boom(title, year=None, **kw):
             raise f.ProviderUnavailable("All kuryana mirrors unavailable")
         monkeypatch.setattr(f, "get_mdl_rating", boom)
         with pytest.raises(f.ProviderUnavailable):
@@ -71,7 +71,7 @@ class TestProviderUnavailable:
         """End-to-end: anime folder with [MAL X.X] suffix must NOT be renamed
         to [IMDb Y.Y] when Jikan is down."""
         folder = make_series("Some Anime (2024) [MAL 8.5]")
-        def boom(title, year=None):
+        def boom(title, year=None, **kw):
             raise f.ProviderUnavailable("Jikan returned 504")
         monkeypatch.setattr(f, "get_mal_rating", boom)
         patch_providers["imdb_rating"] = "7.0"   # would-be wrong fallback
@@ -2185,10 +2185,12 @@ class TestValidateConfigReturnCode:
 
         class _R:
             status_code = 200
-            def json(self_): return {"Response": "True"}
+            # Body satisfies both OMDb (Response) and AniList (data.Media.meanScore).
+            def json(self_): return {"Response": "True", "data": {"Media": {"meanScore": 90}}}
             def raise_for_status(self_): pass
         monkeypatch.setattr(f, "http",
-                            lambda: type("S", (), {"get": staticmethod(lambda *a, **k: _R())})())
+                            lambda: type("S", (), {"get": staticmethod(lambda *a, **k: _R()),
+                                                   "post": staticmethod(lambda *a, **k: _R())})())
 
     def test_all_healthy_returns_zero(self, monkeypatch):
         self._stub_healthy(monkeypatch)
@@ -2317,53 +2319,182 @@ class TestRatingDateStamp:
         assert abs(got - sentinel) < 5                             # date untouched
 
 
-# ---------- Live MAL score via the official API (Jikan's score can lag) ----------
+# ---------- Anime resolution: Fribb ID map -> MAL id -> live score ----------
 
-def _one_response(monkeypatch, resp):
-    """Point f.http() at a stub whose .get() always returns `resp`."""
-    monkeypatch.setattr(f, "http",
-                        lambda: type("S", (), {"get": staticmethod(lambda *a, **k: resp)})())
+def _http_get(monkeypatch, status, body):
+    r = type("R", (), {"status_code": status, "json": staticmethod(lambda: body)})()
+    monkeypatch.setattr(f, "http", lambda: type("S", (), {"get": staticmethod(lambda *a, **k: r)})())
+
+def _http_post(monkeypatch, status, body):
+    r = type("R", (), {"status_code": status, "json": staticmethod(lambda: body)})()
+    monkeypatch.setattr(f, "http", lambda: type("S", (), {"post": staticmethod(lambda *a, **k: r)})())
 
 
-class TestMalLiveScore:
-    def test_none_when_no_client_id(self, monkeypatch):
+class TestAnimeIdMap:
+    """Deterministic tvdb/tmdb/imdb -> MAL id via the Fribb map (no title search)."""
+    FAKE = [
+        {"mal_id": 52991, "tvdb_id": 424536, "imdb_id": ["tt22248376"], "type": "TV", "season": {"tvdb": 1}},
+        {"mal_id": 100, "tvdb_id": 70350, "type": "TV", "season": {"tvdb": 1}},     # canonical S1
+        {"mal_id": 200, "tvdb_id": 70350, "type": "OVA", "season": {"tvdb": 2}},
+        {"mal_id": 300, "tvdb_id": 70350, "type": "TV", "season": {"tvdb": 2}},
+        # themoviedb_id.movie is a LIST in real Fribb data — must key on the int, not "[id]".
+        {"mal_id": 9999, "themoviedb_id": {"movie": [12345]}, "imdb_id": ["tt9999999"], "type": "MOVIE"},
+        # season-0 special sharing a tvdb id with the S1 TV entry (must NOT win).
+        {"mal_id": 49, "tvdb_id": 78920, "type": "OVA", "season": {"tvdb": 0}},
+        {"mal_id": 303, "tvdb_id": 78920, "type": "TV", "season": {"tvdb": 1}},
+    ]
+    def _inject(self, monkeypatch):
+        monkeypatch.setattr(f, "_anime_map", f._build_anime_map(self.FAKE))
+
+    def test_single_tvdb_resolves(self, monkeypatch):
+        self._inject(monkeypatch)
+        assert f._resolve_mal_id("sonarr", "424536") == 52991
+
+    def test_multicour_picks_primary_s1_tv(self, monkeypatch):
+        self._inject(monkeypatch)                              # 70350 -> {100(S1 TV),200(OVA),300(S2 TV)}
+        assert f._resolve_mal_id("sonarr", "70350") == 100
+
+    def test_season0_special_does_not_outrank_s1_tv(self, monkeypatch):
+        self._inject(monkeypatch)                              # 78920 -> {49(S0 OVA), 303(S1 TV)}
+        assert f._resolve_mal_id("sonarr", "78920") == 303
+
+    def test_radarr_movie_by_tmdb(self, monkeypatch):
+        self._inject(monkeypatch)                              # real list form {"movie": [12345]}
+        assert f._resolve_mal_id("radarr", "12345") == 9999
+
+    def test_imdb_secondary_anchor(self, monkeypatch):
+        self._inject(monkeypatch)
+        assert f._resolve_mal_id("sonarr", "000", imdb_id="tt22248376") == 52991
+
+    def test_no_hit_returns_none(self, monkeypatch):
+        self._inject(monkeypatch)
+        assert f._resolve_mal_id("sonarr", "000") is None
+
+    def test_empty_map_returns_none(self, monkeypatch):
+        monkeypatch.setattr(f, "_anime_map", {})
+        assert f._resolve_mal_id("sonarr", "424536") is None
+
+    def test_no_id_skips_map_load(self, monkeypatch):
+        def boom():
+            raise AssertionError("must not download/load the map when no id was supplied")
+        monkeypatch.setattr(f, "_load_anime_map", boom)
+        assert f._resolve_mal_id(None, None, None) is None
+
+
+class TestMalDetails:
+    def test_none_without_client_id(self, monkeypatch):
         monkeypatch.setattr(f, "MAL_CLIENT_ID", "")
-        assert f.get_mal_score_live(52991) is None
+        assert f.get_mal_details(52991) is None
 
-    def test_none_when_no_mal_id(self, monkeypatch):
+    def test_returns_mean_and_title(self, monkeypatch):
         monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
-        assert f.get_mal_score_live(None) is None
+        _http_get(monkeypatch, 200, {"id": 52991, "mean": 9.26, "title": "Sousou no Frieren"})
+        d = f.get_mal_details(52991)
+        assert d["mean"] == 9.26 and d["title"] == "Sousou no Frieren"
 
-    def test_returns_live_mean(self, monkeypatch):
+    def test_non_200_returns_none(self, monkeypatch):
         monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
-        _one_response(monkeypatch, type("R", (), {"status_code": 200,
-                      "json": staticmethod(lambda: {"id": 52991, "mean": 9.26})})())
-        assert f.get_mal_score_live(52991) == 9.26
+        _http_get(monkeypatch, 404, {})
+        assert f.get_mal_details(52991) is None
 
-    def test_none_on_error_status(self, monkeypatch):
+    def test_missing_mean_kept_as_none(self, monkeypatch):
         monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
-        _one_response(monkeypatch, type("R", (), {"status_code": 403,
-                      "json": staticmethod(lambda: {})})())
-        assert f.get_mal_score_live(52991) is None            # -> caller uses Jikan
+        _http_get(monkeypatch, 200, {"id": 52991, "title": "X"})   # no "mean"
+        d = f.get_mal_details(52991)
+        assert d["mean"] is None and d["title"] == "X"
 
-    def test_none_when_mean_missing(self, monkeypatch):
+
+class TestAnilistMedia:
+    def test_meanscore_scaled_and_title(self, monkeypatch):
+        _http_post(monkeypatch, 200, {"data": {"Media": {"meanScore": 91, "title": {"romaji": "Sousou no Frieren"}}}})
+        assert f._anilist_media(52991) == (9.1, "Sousou no Frieren")
+
+    def test_non_200_returns_none_pair(self, monkeypatch):
+        _http_post(monkeypatch, 500, {})
+        assert f._anilist_media(52991) == (None, None)
+
+    def test_null_score_still_returns_title(self, monkeypatch):
+        _http_post(monkeypatch, 200, {"data": {"Media": {"meanScore": None, "title": {"romaji": "X"}}}})
+        assert f._anilist_media(52991) == (None, "X")
+
+    def test_no_mal_id_returns_none_pair(self):
+        assert f._anilist_media(None) == (None, None)
+
+
+class TestMalSearchFallback:
+    def test_match_returns_id_and_title(self, monkeypatch):
         monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
-        _one_response(monkeypatch, type("R", (), {"status_code": 200,
-                      "json": staticmethod(lambda: {"id": 52991})})())  # no "mean"
-        assert f.get_mal_score_live(52991) is None
+        _http_get(monkeypatch, 200, {"data": [{"node": {
+            "id": 52991, "title": "Frieren", "start_date": "2023-09-29"}}]})
+        assert f._mal_search_id("Frieren", "2023") == (52991, "Frieren")
 
-    def _fake_jikan(self, monkeypatch, cached_score=8.0):
-        resp = type("R", (), {"status_code": 200, "json": staticmethod(lambda: {
-            "data": [{"mal_id": 52991, "title": "Frieren", "score": cached_score,
-                      "year": 2023, "url": "https://myanimelist.net/anime/52991"}]})})()
-        _one_response(monkeypatch, resp)
+    def test_no_confident_match_returns_none(self, monkeypatch):
+        monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
+        _http_get(monkeypatch, 200, {"data": [{"node": {
+            "id": 1, "title": "Totally Different Show", "start_date": "1999"}}]})
+        assert f._mal_search_id("Frieren", "2023") == (None, None)
 
-    def test_rating_prefers_live_over_jikan_cache(self, monkeypatch, clear_env_vars):
-        self._fake_jikan(monkeypatch, cached_score=8.0)       # stale Jikan copy
-        monkeypatch.setattr(f, "get_mal_score_live", lambda mal_id: 9.26)
-        assert f.get_mal_rating("Frieren (2023)", "2023") == ("9.3", "MAL")
+    def test_5xx_raises_provider_unavailable(self, monkeypatch):
+        monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
+        _http_get(monkeypatch, 503, {})
+        with pytest.raises(f.ProviderUnavailable):
+            f._mal_search_id("Frieren", "2023")
 
-    def test_rating_falls_back_to_jikan_when_live_none(self, monkeypatch, clear_env_vars):
-        self._fake_jikan(monkeypatch, cached_score=8.0)
-        monkeypatch.setattr(f, "get_mal_score_live", lambda mal_id: None)
-        assert f.get_mal_rating("Frieren (2023)", "2023") == ("8.0", "MAL")
+
+class TestGetMalRatingResolver:
+    """The orchestration: id-map -> search fallback -> MAL score -> AniList fallback."""
+    def test_id_map_then_mal_score(self, monkeypatch, clear_env_vars):
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: 52991)
+        monkeypatch.setattr(f, "get_mal_details", lambda mid: {"mean": 9.26, "title": "Sousou no Frieren"})
+        assert f.get_mal_rating("Frieren", "2023", service="sonarr", other_id="424536") == ("9.3", "MAL")
+
+    def test_falls_back_to_search_on_map_miss(self, monkeypatch, clear_env_vars):
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: None)
+        monkeypatch.setattr(f, "_mal_search_id", lambda t, y=None: (52991, "Sousou no Frieren"))
+        monkeypatch.setattr(f, "get_mal_details", lambda mid: {"mean": 9.2, "title": "Sousou no Frieren"})
+        assert f.get_mal_rating("Frieren", "2023") == ("9.2", "MAL")
+
+    def test_anilist_fallback_when_mal_has_no_score(self, monkeypatch, clear_env_vars):
+        # MAL reachable but this id has no mean -> AniList supplies the score.
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: 52991)
+        monkeypatch.setattr(f, "get_mal_details", lambda mid: {"mean": None, "title": "X"})
+        monkeypatch.setattr(f, "_anilist_media", lambda mid: (9.1, "Sousou no Frieren"))
+        assert f.get_mal_rating("Frieren", "2023", service="sonarr", other_id="1") == ("9.1", "MAL")
+
+    def test_reachable_but_unscored_returns_none(self, monkeypatch, clear_env_vars):
+        # BUG-2 regression: MAL answered (dict) with mean=null and AniList has none
+        # -> genuinely unscored -> return None so the caller falls back to IMDb,
+        # NOT ProviderUnavailable (which would leave the folder unrated forever).
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: 52991)
+        monkeypatch.setattr(f, "get_mal_details", lambda mid: {"mean": None, "title": "X"})
+        monkeypatch.setattr(f, "_anilist_media", lambda mid: (None, None))
+        assert f.get_mal_rating("Frieren", "2023", service="sonarr", other_id="1") is None
+
+    def test_mal_unreachable_raises_provider_unavailable(self, monkeypatch, clear_env_vars):
+        # MAL details unreachable (None) + AniList none -> transient outage -> keep existing.
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: 52991)
+        monkeypatch.setattr(f, "get_mal_details", lambda mid: None)
+        monkeypatch.setattr(f, "_anilist_media", lambda mid: (None, None))
+        with pytest.raises(f.ProviderUnavailable):
+            f.get_mal_rating("Frieren", "2023", service="sonarr", other_id="1")
+
+    def test_no_match_returns_none(self, monkeypatch, clear_env_vars):
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: None)
+        monkeypatch.setattr(f, "_mal_search_id", lambda t, y=None: (None, None))
+        assert f.get_mal_rating("Whatever", "2023") is None
+
+    def test_anilist_title_cached_when_mal_details_missing(self, monkeypatch, clear_env_vars):
+        # BUG-5 regression: MAL details unavailable but AniList scores it -> use AniList's romaji title.
+        f._mal_title_cache.pop(f._provider_cache_key("Frieren", "2023"), None)
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: 52991)
+        monkeypatch.setattr(f, "get_mal_details", lambda mid: None)
+        monkeypatch.setattr(f, "_anilist_media", lambda mid: (9.1, "Sousou no Frieren"))
+        assert f.get_mal_rating("Frieren", "2023", service="sonarr", other_id="1") == ("9.1", "MAL")
+        assert f._mal_title_cache.get(f._provider_cache_key("Frieren", "2023")) == "Sousou no Frieren"
+
+    def test_caches_original_title_for_twitter(self, monkeypatch, clear_env_vars):
+        f._mal_title_cache.pop(f._provider_cache_key("Frieren", "2023"), None)
+        monkeypatch.setattr(f, "_resolve_mal_id", lambda *a, **k: 52991)
+        monkeypatch.setattr(f, "get_mal_details", lambda mid: {"mean": 9.3, "title": "Sousou no Frieren"})
+        f.get_mal_rating("Frieren", "2023", service="sonarr", other_id="1")
+        assert f._mal_title_cache.get(f._provider_cache_key("Frieren", "2023")) == "Sousou no Frieren"

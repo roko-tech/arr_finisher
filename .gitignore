@@ -13,6 +13,7 @@ __pycache__/
 # RotatingFileHandler backups: arr_finisher.log.1, .log.2, .log.3
 *.log.[0-9]*
 .rating_cache.json
+.anime_map_cache.json
 arr_finisher_setup.txt
 
 # User scratch

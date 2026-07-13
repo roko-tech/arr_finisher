@@ -5,15 +5,22 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
 ## Unreleased
 
 ### Added
-- **Live anime scores from MyAnimeList's official API.** Jikan (the unofficial
-  API used to resolve title → anime) serves a *cached* score that can lag MAL by
-  days. `get_mal_rating` now keeps Jikan for the search/matching it's good at,
-  but pulls the actual number from MAL's official API (`get_mal_score_live`:
-  `GET /v2/anime/{id}?fields=mean`, `X-MAL-CLIENT-ID` header — public reads need
-  no OAuth). Falls back to Jikan's cached score when `MAL_CLIENT_ID` is unset or
-  the API is unreachable, so it degrades gracefully. Mirrors the IMDb pattern
-  (GraphQL live → OMDb fallback). New optional env var `MAL_CLIENT_ID`; added to
-  `--validate`'s connectivity probes.
+- **Anime ratings resolve by ID, live — Jikan dropped entirely.** Jikan (the
+  unofficial MyAnimeList API) both served a *cached* score that lagged MAL by
+  days and kept going down (persistent 504s). `get_mal_rating` was rebuilt:
+  - **Deterministic ID resolution.** Sonarr's `tvdbId` / Radarr's `tmdbId` (with
+    `imdbId` as a secondary anchor) → MAL id via the [Fribb/anime-lists](https://github.com/Fribb/anime-lists)
+    cross-map, downloaded once and cached in `.anime_map_cache.json`
+    (`ARR_FINISHER_ANIME_MAP_TTL_DAYS`, default 7). No fuzzy title matching. A
+    TVDB series fans out to many MAL entries (one per cour), so `_pick_primary_mal`
+    picks the canonical first TV season (lowest TVDB season, TV before OVA/SPECIAL).
+  - **Live score** from MAL's official API (`get_mal_details`: `X-MAL-CLIENT-ID`
+    header, public reads need no OAuth), with **AniList** (`_anilist_score`,
+    keyless, queried by MAL id) as the score fallback when MAL has none.
+  - **Fallbacks:** MAL's own title search (`_mal_search_id`) when the ID isn't in
+    the map; `ProviderUnavailable` on a transient outage keeps the existing rating
+    (never demotes anime to IMDb). New env vars `MAL_CLIENT_ID`,
+    `FRIBB_ANIME_LIST_URL`, `ANILIST_API_URL`; `--validate` now probes MAL + AniList.
 - **Twitter shortcut searches an anime's original/alternate titles too.** For
   anime, the `Twitter.lnk` search now covers the English/folder title *plus* the
   show's original and alternate titles — e.g. *Koukaku Kidoutai* for *Ghost in

@@ -31,7 +31,7 @@ except Exception:
 # Raised when a rating provider has a transient outage (5xx, timeout, network
 # error). The caller should keep the folder's existing rating rather than
 # falling back to a different provider — otherwise an anime that's normally
-# rated by MAL gets re-rated as IMDb while Jikan is down, then incorrectly
+# rated by MAL gets re-rated as IMDb while MAL is unreachable, then incorrectly
 # renamed. Returning None silently from get_mal_rating / get_mdl_rating used
 # to cause exactly that bug (13 anime folders rebadged during a real outage).
 class ProviderUnavailable(Exception):
@@ -139,17 +139,29 @@ KURYANA_BASE_URLS = [
     "https://kuryana.vercel.app",
 ]
 
-# Jikan = unofficial MyAnimeList API. Used to resolve title -> anime (search +
-# matching). Its `score` field is a CACHED copy of MAL's value that can lag the
-# live score by days, so we prefer MAL's official API for the number (below).
-JIKAN_BASE_URL = _require_env("JIKAN_BASE_URL") or "https://api.jikan.moe/v4"
-
-# MAL's official API — returns the LIVE `mean` score. Public catalog reads need
-# only a client-ID header (no OAuth user token); create one at MAL > Preferences
-# > API. Optional: when MAL_CLIENT_ID is unset, get_mal_rating falls back to
-# Jikan's cached score.
+# MAL's official API — the LIVE anime score and authoritative id->details
+# lookup. Public catalog reads need only a client-ID header (no OAuth user
+# token); create one at MAL > Preferences > API. Strongly recommended: without
+# it, anime resolve ONLY via the Fribb ID map (no MAL title-search fallback) and
+# score via keyless AniList — so an anime missing from the map falls to IMDb.
 MAL_CLIENT_ID    = _require_env("MAL_CLIENT_ID")
 MAL_API_BASE_URL = _require_env("MAL_API_BASE_URL") or "https://api.myanimelist.net/v2"
+
+# Fribb/anime-lists: a community ID cross-map (TheTVDB / TMDB / IMDb -> MAL).
+# Downloaded once and cached locally (ANIME_MAP_TTL_DAYS), so anime resolve to a
+# MAL id by ID — deterministically and offline — instead of by fuzzy title
+# search. Replaces the old Jikan search entirely (Jikan lagged and kept 504ing).
+FRIBB_ANIME_LIST_URL = _require_env("FRIBB_ANIME_LIST_URL") or \
+    "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json"
+ANIME_MAP_CACHE_PATH = os.path.join(SCRIPT_DIR, ".anime_map_cache.json")
+try:
+    ANIME_MAP_TTL_DAYS = int(os.environ.get("ARR_FINISHER_ANIME_MAP_TTL_DAYS", "7"))
+except (TypeError, ValueError):
+    ANIME_MAP_TTL_DAYS = 7
+
+# AniList GraphQL — keyless live score, queryable DIRECTLY by MAL id. The score
+# fallback when MAL's API has no score for a title or is unreachable.
+ANILIST_API_URL = _require_env("ANILIST_API_URL") or "https://graphql.anilist.co"
 
 # Primary search language (ISO 639-1) — used by Twitter hashtag search and
 # OpenSubtitles listings. Falls back to "ar" if unset for backward compat.
@@ -745,7 +757,7 @@ def get_imdb_rating_from_omdb(imdb_id: str) -> str:
 # Replaces the previous HTML JSON-LD scrape, which stopped working when IMDb
 # put the site behind AWS WAF (requests get HTTP 202 + empty body without JS).
 # Overridable via IMDB_GRAPHQL_URL env var (matches the pattern of
-# KURYANA_BASE_URL / JIKAN_BASE_URL — useful if IMDb moves the endpoint).
+# KURYANA_BASE_URL / MAL_API_BASE_URL — useful if IMDb moves the endpoint).
 _IMDB_GRAPHQL_URL = _require_env("IMDB_GRAPHQL_URL") or "https://caching.graphql.imdb.com/"
 _IMDB_RATING_QUERY = (
     "query R($id: ID!) { title(id: $id) { "
@@ -820,6 +832,7 @@ def _title_similarity(a, b):
 # here so create_shortcuts can link straight to the show's page instead of a
 # search URL. Keyed by (title-without-year, year).
 _mdl_url_cache = {}
+_anime_map = None       # lazy-loaded Fribb ID map: {tvdb:{}, tmdb_movie:{}, imdb:{}}
 _mal_url_cache = {}
 # get_mal_rating also caches the anime's original (romaji) title here — e.g.
 # "Yomi no Tsugai" for "Daemons of the Shadow Realm" — so the Twitter shortcut
@@ -1024,149 +1037,298 @@ def _normalize_for_match(s):
     """Lowercase and strip any trailing (YYYY) so title comparisons are fair."""
     return re.sub(r'\s*\(\d{4}\)\s*$', '', (s or '')).strip().lower()
 
-def _all_candidate_titles(item):
-    """Collect every title variant jikan knows about for an anime entry."""
-    out = []
-    for key in ("title", "title_english", "title_japanese"):
-        v = item.get(key)
-        if v: out.append(v)
-    out.extend(item.get("title_synonyms") or [])
-    for t in (item.get("titles") or []):
-        v = t.get("title") if isinstance(t, dict) else None
-        if v: out.append(v)
-    return out
+# ==========================
+# Anime ID map (Fribb/anime-lists) — deterministic title-folder -> MAL id
+# ==========================
+def _build_anime_map(entries):
+    """Reduce Fribb's anime-list-full.json to the lookups we need. Keys are the
+    ids Sonarr/Radarr hand us (tvdb / themoviedb.movie / imdb); each maps to a
+    list of {mal, season, type} candidates (a TVDB series can span many MAL
+    entries — one per cour)."""
+    tvdb, tmdb_movie, imdb = {}, {}, {}
+    for e in entries or []:
+        mal = e.get("mal_id")
+        if not mal:
+            continue
+        season = e.get("season")
+        season = season.get("tvdb") if isinstance(season, dict) else None
+        rec = {"mal": mal, "season": season, "type": e.get("type")}
+        t = e.get("tvdb_id")
+        if isinstance(t, int):
+            tvdb.setdefault(str(t), []).append(rec)
+        tm = e.get("themoviedb_id")
+        if isinstance(tm, dict):
+            # Fribb stores themoviedb_id.movie as a LIST (e.g. {"movie": [128]}),
+            # occasionally a scalar — normalize so keys are plain "128", not "[128]".
+            movie = tm.get("movie")
+            for mv in (movie if isinstance(movie, list) else [movie] if movie else []):
+                tmdb_movie.setdefault(str(mv), []).append(rec)
+        for im in (e.get("imdb_id") or []):
+            if im:
+                imdb.setdefault(str(im), []).append(rec)
+    return {"tvdb": tvdb, "tmdb_movie": tmdb_movie, "imdb": imdb}
 
-def get_mal_score_live(mal_id):
-    """Best-effort: fetch an anime's current `mean` score from MAL's official
-    API by id, so we don't ship Jikan's cached (possibly days-stale) copy.
-    Returns a float, or None when MAL_CLIENT_ID is unset, the API is
-    unreachable, or the score is missing — the caller then falls back to
-    Jikan's `score`. Never raises (a live-score miss must not lose the match)."""
+def _anime_map_is_fresh():
+    try:
+        return (time.time() - os.path.getmtime(ANIME_MAP_CACHE_PATH)) < ANIME_MAP_TTL_DAYS * 86400
+    except OSError:
+        return False
+
+def _load_anime_map():
+    """Lazy-load the Fribb ID map, refreshing from GitHub when the local cache is
+    missing or older than ANIME_MAP_TTL_DAYS. Fully degradable: on a download
+    failure it uses a stale cache if present, else returns {} so the caller falls
+    back to MAL title search."""
+    global _anime_map
+    if _anime_map is not None:
+        return _anime_map
+    if _anime_map_is_fresh():
+        try:
+            with open(ANIME_MAP_CACHE_PATH, encoding="utf-8") as f:
+                _anime_map = json.load(f)
+                return _anime_map
+        except Exception as e:
+            log_err(f"Anime map cache unreadable ({e}); re-downloading")
+    try:
+        r = http().get(FRIBB_ANIME_LIST_URL, timeout=60)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        _anime_map = _build_anime_map(r.json())
+        try:
+            with open(ANIME_MAP_CACHE_PATH, "w", encoding="utf-8") as f:
+                json.dump(_anime_map, f)
+        except OSError as e:
+            log_err(f"Could not cache anime map: {e}")
+        log(f"Anime ID map refreshed: {len(_anime_map['tvdb'])} tvdb / "
+            f"{len(_anime_map['tmdb_movie'])} tmdb-movie / {len(_anime_map['imdb'])} imdb keys")
+        return _anime_map
+    except Exception as e:
+        log_err(f"Could not download anime ID map: {_redact(e)}")
+        try:
+            with open(ANIME_MAP_CACHE_PATH, encoding="utf-8") as f:
+                _anime_map = json.load(f)
+                log("Using stale anime map cache")
+                return _anime_map
+        except Exception:
+            _anime_map = {}          # empty -> resolver returns None -> title-search fallback
+            return _anime_map
+
+def _pick_primary_mal(cands):
+    """A TVDB series maps to many MAL entries (cours/OVAs/specials); arr_finisher
+    tags ONE rating per series folder, so pick the canonical first TV season: TV
+    type ahead of OVA/SPECIAL/MOVIE, then lowest *positive* TVDB season (season 0
+    is TheTVDB's specials bucket, so it's pushed last), then lowest (oldest) MAL
+    id. Type is the primary key so a season-0 special can't outrank the S1 TV entry."""
+    def rank(c):
+        type_rank = 0 if (c.get("type") == "TV") else 1
+        season = c.get("season")
+        season = season if (isinstance(season, int) and season > 0) else 9999
+        return (type_rank, season, c.get("mal") or 10 ** 9)
+    return sorted(cands, key=rank)[0].get("mal")
+
+def _resolve_mal_id(service, other_id, imdb_id=None):
+    """Deterministically resolve an anime to its MAL id via the Fribb ID map.
+    other_id = Sonarr tvdbId (TV) or Radarr tmdbId (movie); imdb_id is a
+    secondary anchor. Returns an int MAL id, or None (caller falls back to MAL
+    title search)."""
+    # No usable id -> nothing to look up; skip the map load entirely so the
+    # regenerate/prefetch path (all ids None) doesn't download the ~8MB list.
+    if not ((service in ("sonarr", "radarr") and other_id) or imdb_id):
+        return None
+    amap = _load_anime_map()
+    if not amap:
+        return None
+    cands = []
+    if service == "sonarr" and other_id:
+        cands = amap.get("tvdb", {}).get(str(other_id), [])
+    elif service == "radarr" and other_id:
+        cands = amap.get("tmdb_movie", {}).get(str(other_id), [])
+    if not cands and imdb_id:
+        cands = amap.get("imdb", {}).get(str(imdb_id), [])
+    if not cands:
+        return None
+    return cands[0].get("mal") if len(cands) == 1 else _pick_primary_mal(cands)
+
+# ==========================
+# MAL official API + AniList fallback (scores keyed by MAL id)
+# ==========================
+def get_mal_details(mal_id):
+    """Best-effort: fetch {'mean', 'title', 'alt_titles'} from MAL's official API
+    by id. Returns a dict, or None when MAL_CLIENT_ID is unset / the API is
+    unreachable / the id is unknown. Never raises — a miss falls through to
+    AniList, it must not lose an already-resolved match."""
     if not mal_id or not MAL_CLIENT_ID:
         return None
     try:
         r = http().get(f"{MAL_API_BASE_URL}/anime/{int(mal_id)}",
-                       params={"fields": "mean"},
+                       params={"fields": "mean,title,alternative_titles"},
                        headers={"X-MAL-CLIENT-ID": MAL_CLIENT_ID},
                        timeout=15)
         if r.status_code != 200:
-            log_debug(f"MAL API returned {r.status_code} for anime {mal_id}; using Jikan's cached score")
+            log_debug(f"MAL API returned {r.status_code} for anime {mal_id}")
             return None
-        val = float((r.json() or {}).get("mean"))
-        return val if val > 0 else None
+        j = r.json() or {}
+        mean = j.get("mean")
+        return {"mean": float(mean) if mean else None,
+                "title": j.get("title"),
+                "alt_titles": j.get("alternative_titles") or {}}
     except Exception as e:
-        log_debug(f"MAL API live-score lookup failed for {mal_id}: {_redact(e)}")
+        log_debug(f"MAL API details lookup failed for {mal_id}: {_redact(e)}")
         return None
 
-def get_mal_rating(title, year=None):
-    """
-    Resolve the anime via jikan (search + matching), then return
-    (rating_str, 'MAL') using MAL's LIVE `mean` when available, falling back to
-    jikan's cached `score`. Returns None when there's no confident match.
-    Matches against every known alternative title (English, Japanese, synonyms,
-    titles[] array). Requires year match OR title similarity >= 0.85.
+_ANILIST_QUERY = "query($idMal:Int){Media(idMal:$idMal,type:ANIME){meanScore title{romaji}}}"
 
-    Raises ProviderUnavailable on transient errors (5xx, 429, timeout, network)
-    so the caller can preserve the existing rating instead of falling back to
-    IMDb. Returns None only when jikan responded successfully but no confident
-    match was found.
-    """
-    if not title:
-        return None
+def _anilist_media(mal_id):
+    """Keyless resilience fallback: AniList's live score + romaji title for a MAL
+    id. Returns (score_on_0-10_scale_or_None, romaji_title_or_None). The title
+    lets the Twitter shortcut keep the original name even when MAL's details API
+    is unavailable. None/(None, None) on any failure. Never raises."""
+    if not mal_id:
+        return (None, None)
+    try:
+        r = http().post(ANILIST_API_URL,
+                        json={"query": _ANILIST_QUERY, "variables": {"idMal": int(mal_id)}},
+                        timeout=15)
+        if r.status_code != 200:
+            log_debug(f"AniList returned {r.status_code} for MAL id {mal_id}")
+            return (None, None)
+        media = (((r.json() or {}).get("data") or {}).get("Media") or {})
+        ms = media.get("meanScore")
+        score = round(ms / 10.0, 2) if ms else None
+        title = (media.get("title") or {}).get("romaji") or None
+        return (score, title)
+    except Exception as e:
+        log_debug(f"AniList lookup failed for {mal_id}: {_redact(e)}")
+        return (None, None)
+
+def _mal_candidate_titles(node):
+    """Every title variant MAL's search returns for a node."""
+    out = []
+    if node.get("title"):
+        out.append(node["title"])
+    alt = node.get("alternative_titles") or {}
+    for k in ("en", "ja"):
+        if alt.get(k):
+            out.append(alt[k])
+    out.extend(alt.get("synonyms") or [])
+    return out
+
+def _mal_search_id(title, year=None):
+    """Fallback resolver: MAL's official title search (/v2/anime?q=). Returns
+    (mal_id, mal_title) for a confident match, or (None, None) if MAL responded
+    but nothing matched. Raises ProviderUnavailable on transient API errors so
+    the caller keeps the existing rating instead of demoting to IMDb.
+    Requires year match OR title similarity >= 0.85 (same bar as the old path)."""
+    if not title or not MAL_CLIENT_ID:
+        return (None, None)
     clean = re.sub(r'\s*\(\d{4}\)\s*$', '', title).strip()
     if not clean:
-        return None
+        return (None, None)
     clean_norm = clean.lower()
     try:
-        # NOTE: do NOT pass order_by=score — it overrides jikan's relevance
-        # ranking and returns arbitrary high-rated shows.
-        params = {"q": clean, "limit": 10}
-        r = http().get(f"{JIKAN_BASE_URL}/anime", params=params, timeout=15)
+        r = http().get(f"{MAL_API_BASE_URL}/anime",
+                       params={"q": clean[:64], "limit": 10,
+                               "fields": "start_date,alternative_titles"},
+                       headers={"X-MAL-CLIENT-ID": MAL_CLIENT_ID},
+                       timeout=15)
         if r.status_code in (429, 500, 502, 503, 504):
-            raise ProviderUnavailable(f"Jikan returned {r.status_code}")
+            raise ProviderUnavailable(f"MAL search returned {r.status_code}")
         if r.status_code != 200:
-            return None
-        data = r.json() or {}
-        results = data.get("data") or []
-        if not results:
-            return None
+            return (None, None)
+        nodes = [(d.get("node") or {}) for d in ((r.json() or {}).get("data") or [])]
+        if not nodes:
+            return (None, None)
 
-        def score(item):
-            # Extract year from top-level `year` or `aired.from`
-            yr = None
-            for key in ("year", "aired"):
-                v = item.get(key)
-                if isinstance(v, int):
-                    yr = v
-                elif isinstance(v, dict):
-                    try:
-                        yr = int((v.get("from") or "")[:4])
-                    except (ValueError, TypeError):
-                        yr = None
-                if yr: break
+        def score(node):
+            try:
+                yr = int(str(node.get("start_date") or "")[:4])
+            except (ValueError, TypeError):
+                yr = None
             yr_ok = bool(year) and yr is not None and abs(int(year) - yr) <= 1
-            # Compare against every alternative title, strip year from each
-            sim = max(
-                (_title_similarity(_normalize_for_match(t), clean_norm)
-                 for t in _all_candidate_titles(item)),
-                default=0,
-            )
+            sim = max((_title_similarity(_normalize_for_match(t), clean_norm)
+                       for t in _mal_candidate_titles(node)), default=0)
             return (yr_ok, sim)
 
-        results.sort(key=score, reverse=True)
-        best = results[0]
+        nodes.sort(key=score, reverse=True)
+        best = nodes[0]
         yr_ok, sim = score(best)
         if not yr_ok and sim < 0.85:
             log(f"MAL match rejected for {title!r}: best='{best.get('title')}', similarity={sim:.2f}")
-            return None
-
-        mal_id = best.get("mal_id")
-
-        # Prefer MAL's live `mean` (official API); jikan's `score` is a cached
-        # copy that can lag MAL by days. Fall back to jikan's value when the
-        # official API is unconfigured or unreachable.
-        val = get_mal_score_live(mal_id)
-        if val is None:
-            try:
-                val = float(best.get("score"))
-            except (TypeError, ValueError):
-                return None
-        if val <= 0:
-            return None
-
-        # Cache the direct MAL URL (from jikan) or build it from mal_id
-        mal_url = best.get("url")
-        if not mal_url and mal_id:
-            mal_url = f"https://myanimelist.net/anime/{mal_id}"
-        if mal_url:
-            _mal_url_cache[_provider_cache_key(title, year)] = mal_url
-
-        # Cache the original (romaji) title — jikan's `title`, e.g.
-        # "Yomi no Tsugai" — so the Twitter shortcut can search for the original
-        # alongside the English title. This is MAL's default title (what IMDb
-        # shows as "Original title"), NOT the native Japanese script.
-        orig_title = (best.get("title") or "").strip()
-        if orig_title:
-            _mal_title_cache[_provider_cache_key(title, year)] = orig_title
-
-        return (f"{val:.1f}", "MAL")
+            return (None, None)
+        return (best.get("id"), (best.get("title") or "").strip())
     except ProviderUnavailable:
         raise
     except Exception as e:
-        # Anything else (network error, malformed JSON, unexpected shape
-        # raising TypeError/AttributeError) → treat as transient. The point of
-        # ProviderUnavailable is to fully contain provider weirdness so we
-        # never silently fall back to IMDb on bad input from Jikan.
-        raise ProviderUnavailable(f"Jikan lookup failed: {e}") from e
+        raise ProviderUnavailable(f"MAL search failed: {e}") from e
 
-def get_rating_for_title(imdb_id, title, year=None, is_korean=False, is_anime=False):
+def get_mal_rating(title, year=None, service=None, other_id=None, imdb_id=None):
+    """
+    Return (rating_str, 'MAL') for an anime, or None if there's no confident
+    match. Resolution order: (1) deterministic ID map — Sonarr tvdbId / Radarr
+    tmdbId / imdb -> MAL id via Fribb/anime-lists; (2) MAL's own title search as
+    a fallback. Score: MAL's official API `mean`, or AniList's meanScore when MAL
+    has none. Returns None (-> caller uses IMDb) when there's no match OR when the
+    anime resolved but is genuinely unscored (MAL reachable, `mean` null). Raises
+    ProviderUnavailable only on a transient outage (MAL search 5xx, or MAL's
+    details API unreachable) so the caller keeps the folder's existing rating.
+    """
+    # 1. Resolve the MAL id — ID map first (deterministic, offline), then search.
+    mal_id = _resolve_mal_id(service, other_id, imdb_id)
+    searched_title = None
+    if not mal_id:
+        mal_id, searched_title = _mal_search_id(title, year)   # may raise ProviderUnavailable
+    if not mal_id:
+        return None                    # genuinely no anime match -> caller uses IMDb
+
+    # 2. Live score + original title from MAL's official API (None => unreachable).
+    details = get_mal_details(mal_id)
+    score = (details or {}).get("mean")
+    orig_title = ((details or {}).get("title") or searched_title or "").strip()
+
+    # 3. ...falling back to AniList's keyless live score (and romaji title) when
+    #    MAL has no score for this id.
+    if score is None:
+        a_score, a_title = _anilist_media(mal_id)
+        score = a_score
+        if not orig_title and a_title:
+            orig_title = a_title.strip()
+    if score is None:
+        # Resolved an anime but got no score. Two very different causes:
+        #  - MAL's details API was UNREACHABLE (details is None) -> transient:
+        #    raise so the caller keeps the folder's existing rating.
+        #  - MAL answered but the title is genuinely unscored (mean null — a
+        #    brand-new / low-vote anime) and AniList had none either -> return
+        #    None so the caller falls back to IMDb. A permanent state, not an
+        #    outage; raising here would leave the folder unrated forever.
+        if details is None:
+            raise ProviderUnavailable(f"MAL details unreachable for MAL id {mal_id}")
+        return None
+    try:
+        val = float(score)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+
+    # Cache MAL url + original (romaji) title so the Twitter shortcut can search
+    # the original alongside the English/folder title.
+    key = _provider_cache_key(title, year)
+    _mal_url_cache[key] = f"https://myanimelist.net/anime/{mal_id}"
+    if orig_title:
+        _mal_title_cache[key] = orig_title
+
+    return (f"{val:.1f}", "MAL")
+
+def get_rating_for_title(imdb_id, title, year=None, is_korean=False, is_anime=False,
+                         service=None, other_id=None):
     """
     Return (rating, source) — e.g. ("7.5", "MDL"), ("8.9", "MAL"),
     ("8.6", "IMDb"), or ("N/A", "IMDb").
-    Tries MAL for anime, MDL for Korean, falls back to IMDb.
+    Tries MAL for anime, MDL for Korean, falls back to IMDb. `service`/`other_id`
+    (Sonarr tvdbId / Radarr tmdbId) let MAL resolve by ID instead of title search.
     """
     if is_anime and ENABLE_MAL_RATING:
-        result = get_mal_rating(title, year)
+        result = get_mal_rating(title, year, service=service, other_id=other_id, imdb_id=imdb_id)
         if result:
             return result
     if is_korean and ENABLE_MDL_RATING:
@@ -1724,7 +1886,7 @@ def _series_wide_alt_titles(series):
 def _fetch_sonarr_alt_titles(series_id):
     """Fetch a Sonarr series by id and return its series-wide alternate titles.
     Best-effort — returns [] on missing id or any error (the Twitter shortcut
-    then falls back to the Jikan romaji, or the English title alone)."""
+    then falls back to the MAL romaji, or the English title alone)."""
     if not series_id:
         return []
     try:
@@ -1756,7 +1918,7 @@ def _anime_alt_titles(sonarr_alts, imdb_id):
     has any; otherwise IMDb's "Original title" (covers Sonarr's ~35% misses).
     IMDb is a fallback, not a union — when Sonarr already carries the title we
     don't also add IMDb's circumflex-romanized variant. Deduped
-    case-insensitively; Jikan stays a last-resort in create_shortcuts."""
+    case-insensitively; MAL stays a last-resort in create_shortcuts."""
     alts = [t.strip() for t in (sonarr_alts or []) if (t or "").strip()]
     if not alts:
         imdb_orig = (get_imdb_original_title(imdb_id) or "").strip()
@@ -1815,7 +1977,7 @@ def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_k
             # search also catches tweets that reference the show by its original
             # name. For anime, `alt_titles` holds Sonarr's series-wide alternate
             # titles (already fetched, works offline); when Sonarr has none, fall
-            # back to the Jikan romaji title cached during the rating lookup.
+            # back to the MAL romaji title cached during the rating lookup.
             extra_titles = list(alt_titles or [])
             if is_anime and not extra_titles:
                 orig = _mal_title_cache.get(_provider_cache_key(title, year))
@@ -2278,7 +2440,7 @@ def _process(service, path, force_refresh=False):
 
     # Sweep freshness cache key: prefer the IMDb id, but fall back to
     # service+id so anime/K-drama titles that lack an IMDb id are still cached
-    # and skipped on the next sweep (otherwise they re-hit Jikan/kuryana nightly).
+    # and skipped on the next sweep (otherwise they re-hit MAL/kuryana nightly).
     rating_key = imdb or (f"{service}:{env_obj_id}" if env_obj_id else "")
 
     # Sweep mode: skip if rating was checked recently AND the folder still
@@ -2336,7 +2498,8 @@ def _process(service, path, force_refresh=False):
 
         provider_failed = False
         try:
-            rating, source = get_rating_for_title(imdb, title, year, is_korean=is_korean, is_anime=is_anime)
+            rating, source = get_rating_for_title(imdb, title, year, is_korean=is_korean,
+                                                  is_anime=is_anime, service=service, other_id=other_id)
         except ProviderUnavailable as e:
             # Provider (MAL/MDL) is having a transient outage. Keep the
             # folder's existing rating — DON'T fall back to IMDb, which
@@ -2416,7 +2579,7 @@ def _process(service, path, force_refresh=False):
             # For anime, feed the show's original/alternate titles into the
             # Twitter search: Sonarr's series-wide alternate titles (Sonarr series
             # only — Radarr's alternateTitles is an unusable TMDB locale dump) plus
-            # IMDb's "Original title". Jikan romaji stays a fallback inside
+            # IMDb's "Original title". MAL romaji stays a fallback inside
             # create_shortcuts for the rare title neither covers.
             alt_titles = None
             if is_anime and ENABLE_SHORTCUT_TWITTER:
@@ -2536,10 +2699,18 @@ def validate_config():
     except Exception as e:
         fail(f"http  OMDb unreachable: {_redact(e)}")
     probe_any("Kuryana", [f"{u}/search/q/reverse" for u in KURYANA_BASE_URLS])
-    probe("Jikan",  f"{JIKAN_BASE_URL}/anime?q=frieren&limit=1")
     if MAL_CLIENT_ID:
         probe("MAL API", f"{MAL_API_BASE_URL}/anime/52991?fields=mean",
               {"X-MAL-CLIENT-ID": MAL_CLIENT_ID})
+    # AniList — keyless anime-score fallback (also the score source when
+    # MAL_CLIENT_ID is unset). POST-only, so probe() can't cover it.
+    try:
+        if _anilist_media(5114)[0] is not None:
+            ok("http  AniList reachable")
+        else:
+            fail("http  AniList unreachable or returned no score")
+    except Exception as e:
+        fail(f"http  AniList unreachable: {_redact(e)}")
     if SUBDL_API_KEY:
         probe("SubDL", f"https://api.subdl.com/api/v1/subtitles?api_key={SUBDL_API_KEY}&imdb_id=tt0111161&type=movie")
     if OPENSUBTITLES_API_KEY:
@@ -2813,7 +2984,7 @@ def stamp_rating_dates(roots=None):
     return 0
 
 def _prefetch_anime_original_title(is_anime, title, year):
-    """Populate `_mal_title_cache` via one Jikan lookup so a regenerated Twitter
+    """Populate `_mal_title_cache` via one MAL lookup so a regenerated Twitter
     shortcut can include the anime's original (romaji) title. The webhook path
     fills this cache during the rating lookup; regenerate skips ratings, so do
     the single lookup here. Best-effort — a provider outage or a low-confidence
@@ -2831,7 +3002,7 @@ def _prefetch_anime_original_title(is_anime, title, year):
 def regenerate_shortcuts(roots=None):
     """Walk library roots and rebuild every Links/ shortcut from current code.
     Useful after URL formats change (e.g. provider rebrand, new query params).
-    Does NOT re-check ratings, icons, or tooltips — except a lightweight Jikan
+    Does NOT re-check ratings, icons, or tooltips — except a lightweight MAL
     lookup for anime to resolve the original title for the Twitter shortcut
     (the rating itself is discarded, so folder names/dates are untouched)."""
     if roots is None:
@@ -2882,7 +3053,7 @@ def regenerate_shortcuts(roots=None):
                             "sonarr", sid, sub, is_anime, is_korean, need_anime, need_korean)
                         # Twitter search titles for anime: Sonarr's series-wide
                         # alternate titles (already in `obj`, no re-fetch) + IMDb's
-                        # "Original title"; Jikan only when neither yields anything.
+                        # "Original title"; MAL only when neither yields anything.
                         alt_titles = (_anime_alt_titles(_series_wide_alt_titles(obj), imdb_id)
                                       if is_anime and ENABLE_SHORTCUT_TWITTER else None)
                         if is_anime and not alt_titles:
@@ -2898,7 +3069,7 @@ def regenerate_shortcuts(roots=None):
                         is_anime, is_korean = _apply_content_class_tiebreaker(
                             "radarr", mid, sub, is_anime, is_korean, need_anime, need_korean)
                         # Radarr anime: no Sonarr alts (movie), but IMDb still has
-                        # an "Original title"; Jikan only when IMDb yields nothing.
+                        # an "Original title"; MAL only when IMDb yields nothing.
                         alt_titles = (_anime_alt_titles([], imdb_id)
                                       if is_anime and ENABLE_SHORTCUT_TWITTER else None)
                         if is_anime and not alt_titles:

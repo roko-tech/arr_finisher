@@ -38,11 +38,12 @@ Then in Sonarr/Radarr: **Settings → Connect → Custom Script**, point at
 ### Rating source auto-detection
 
 - **Korean** content → [MyDramaList](https://mydramalist.com) (via the unofficial [kuryana](https://github.com/tbdsux/kuryana) API)
-- **Anime** → [MyAnimeList](https://myanimelist.net) (via [jikan](https://jikan.moe))
+- **Anime** → [MyAnimeList](https://myanimelist.net). The anime is resolved to a MAL id **deterministically by ID** — Sonarr's TVDB id / Radarr's TMDB id → MAL id via the [Fribb/anime-lists](https://github.com/Fribb/anime-lists) cross-map (cached locally) — then the live `mean` is read from MAL's official API. Falls back to MAL's own title search when the ID isn't in the map, and to [AniList](https://anilist.co)'s live score when MAL has none.
 - **Everything else** → IMDb. Primary: IMDb's public GraphQL endpoint (live ratings, no API key). Fallback: [OMDb](https://www.omdbapi.com) — used when GraphQL is unreachable, and for the plot-summary tooltip.
 
-A title-similarity + year filter rejects bad fuzzy matches, so you don't
-accidentally end up with the wrong rating for "Bones (2005)" vs some other show.
+For non-anime, a title-similarity + year filter rejects bad fuzzy matches, so you
+don't accidentally end up with the wrong rating for "Bones (2005)" vs some other
+show. Anime skip fuzzy matching entirely when the TVDB/TMDB id is in the map.
 
 ### How a single import flows
 
@@ -113,8 +114,10 @@ variables override the file.
 | `OPENSUBTITLES_API_KEY` | — | Same idea, for OpenSubtitles |
 | `SEARCH_LANGUAGE` | `ar` | ISO code (`ar`, `en`, `ja`, …) used by the Twitter hashtag filter and OpenSubtitles search URL |
 | `KURYANA_BASE_URL` | `https://kuryana.tbdh.app` | Self-host or alternate mirror |
-| `JIKAN_BASE_URL` | `https://api.jikan.moe/v4` | Self-host or alternate mirror |
-| `MAL_CLIENT_ID` | — | Client ID from MAL → Preferences → API (public reads only, no OAuth). Fetches an anime's **live** score from MyAnimeList's official API instead of Jikan's cached copy, which can lag by days. Falls back to Jikan when unset |
+| `MAL_CLIENT_ID` | — | Client ID from MAL → Preferences → API (public reads only, no OAuth). Fetches an anime's **live** `mean` score from MyAnimeList's official API. Strongly recommended; when unset, anime scoring degrades to the keyless AniList fallback (a different 0-10 scale) |
+| `FRIBB_ANIME_LIST_URL` | Fribb `anime-list-full.json` | The TVDB/TMDB/IMDb→MAL cross-map, downloaded once and cached in `.anime_map_cache.json`. Override only to self-host/mirror |
+| `ARR_FINISHER_ANIME_MAP_TTL_DAYS` | `7` | How long the cached anime ID map stays fresh before it's re-downloaded |
+| `ANILIST_API_URL` | `https://graphql.anilist.co` | Keyless anime-score fallback (queried by MAL id). Override only to self-host |
 | `IMDB_GRAPHQL_URL` | `https://caching.graphql.imdb.com/` | Override if IMDb ever moves the endpoint |
 | `ARR_FINISHER_LOG_LEVEL` | `INFO` | Set to `DEBUG` for permanently-verbose logs |
 | `ARR_FINISHER_LOG_DIR` | repo dir | Where to write `arr_finisher.log` (falls back to `%TEMP%`) |
@@ -246,7 +249,8 @@ python arr_finisher.py --verbose                                   # include DEB
   [OK ] http  IMDb GraphQL reachable
   [OK ] http  OMDb reachable (200)
   [OK ] http  Kuryana reachable (200)
-  [OK ] http  Jikan reachable (200)
+  [OK ] http  MAL API reachable (200)
+  [OK ] http  AniList reachable
   [OK ] http  SubDL reachable (200)
   [OK ] http  OpenSubtitles reachable (200)
 
@@ -317,7 +321,7 @@ Explorer view the old Creator.exe `-h` produced.
 
 ```
 tests\run_tests.bat       # fast unit tests (no network, ~0.3 s)
-tests\run_tests.bat all   # + integration tests (hits live kuryana + jikan; sets NETWORK_TESTS=1)
+tests\run_tests.bat all   # + integration tests (hits live kuryana + MAL/AniList; sets NETWORK_TESTS=1)
 ```
 
 ## Changelog
@@ -328,7 +332,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the version history.
 
 - **[maforget/Folder-Icon-Creator](https://github.com/maforget/Folder-Icon-Creator)** — the folder-icon generator this whole project is built around. Its icon-creation logic is now reimplemented natively in Python (Pillow + the shell APIs it reverse-engineered to), but none of this exists without it.
 - **[kuryana](https://github.com/tbdsux/kuryana)** — unofficial MyDramaList API.
-- **[jikan](https://jikan.moe)** — unofficial MyAnimeList API.
+- **[MyAnimeList API](https://myanimelist.net/apiconfig/references/api/v2)** — live anime scores. **[Fribb/anime-lists](https://github.com/Fribb/anime-lists)** (built on [manami-project](https://github.com/manami-project/anime-offline-database) + [Anime-Lists](https://github.com/Anime-Lists/anime-lists)) — the TVDB/TMDB/IMDb→MAL id cross-map. **[AniList](https://anilist.co)** — keyless score fallback.
 - **[OMDb](https://www.omdbapi.com)** — ratings + plot summaries.
 - **[SubDL](https://subdl.com)** and **[OpenSubtitles](https://www.opensubtitles.com)** — direct subtitle URL resolution for the combined Subtitle shortcut.
 - Sites linked from the generated shortcuts: **[IMDb](https://www.imdb.com)**, **[Letterboxd](https://letterboxd.com)**, **[TVTime](https://www.tvtime.com)**, **[Subsource](https://subsource.net)**.

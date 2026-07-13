@@ -68,7 +68,7 @@ def patch_providers(monkeypatch):
     monkeypatch.setattr(f, "_fetch_sonarr_alt_titles", lambda series_id: list(patches["sonarr_alt_titles"]))
     monkeypatch.setattr(f, "get_imdb_original_title", lambda imdb_id: patches["imdb_original_title"])
     monkeypatch.setattr(f, "get_mdl_rating",        lambda title, year=None: patches["mdl_rating"])
-    monkeypatch.setattr(f, "get_mal_rating",        lambda title, year=None: patches["mal_rating"])
+    monkeypatch.setattr(f, "get_mal_rating",        lambda title, year=None, **kw: patches["mal_rating"])
     monkeypatch.setattr(f, "get_subdl_web_url",     lambda *a, **kw: patches["subdl_url"])
     monkeypatch.setattr(f, "get_opensubtitles_web_url", lambda *a, **kw: patches["opensub_url"])
     monkeypatch.setattr(f, "get_omdb_plot",         lambda imdb_id: patches["omdb_plot"])
