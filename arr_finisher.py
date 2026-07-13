@@ -139,8 +139,17 @@ KURYANA_BASE_URLS = [
     "https://kuryana.vercel.app",
 ]
 
-# Jikan = unofficial MyAnimeList API.
+# Jikan = unofficial MyAnimeList API. Used to resolve title -> anime (search +
+# matching). Its `score` field is a CACHED copy of MAL's value that can lag the
+# live score by days, so we prefer MAL's official API for the number (below).
 JIKAN_BASE_URL = _require_env("JIKAN_BASE_URL") or "https://api.jikan.moe/v4"
+
+# MAL's official API — returns the LIVE `mean` score. Public catalog reads need
+# only a client-ID header (no OAuth user token); create one at MAL > Preferences
+# > API. Optional: when MAL_CLIENT_ID is unset, get_mal_rating falls back to
+# Jikan's cached score.
+MAL_CLIENT_ID    = _require_env("MAL_CLIENT_ID")
+MAL_API_BASE_URL = _require_env("MAL_API_BASE_URL") or "https://api.myanimelist.net/v2"
 
 # Primary search language (ISO 639-1) — used by Twitter hashtag search and
 # OpenSubtitles listings. Falls back to "ar" if unset for backward compat.
@@ -1027,9 +1036,33 @@ def _all_candidate_titles(item):
         if v: out.append(v)
     return out
 
+def get_mal_score_live(mal_id):
+    """Best-effort: fetch an anime's current `mean` score from MAL's official
+    API by id, so we don't ship Jikan's cached (possibly days-stale) copy.
+    Returns a float, or None when MAL_CLIENT_ID is unset, the API is
+    unreachable, or the score is missing — the caller then falls back to
+    Jikan's `score`. Never raises (a live-score miss must not lose the match)."""
+    if not mal_id or not MAL_CLIENT_ID:
+        return None
+    try:
+        r = http().get(f"{MAL_API_BASE_URL}/anime/{int(mal_id)}",
+                       params={"fields": "mean"},
+                       headers={"X-MAL-CLIENT-ID": MAL_CLIENT_ID},
+                       timeout=15)
+        if r.status_code != 200:
+            log_debug(f"MAL API returned {r.status_code} for anime {mal_id}; using Jikan's cached score")
+            return None
+        val = float((r.json() or {}).get("mean"))
+        return val if val > 0 else None
+    except Exception as e:
+        log_debug(f"MAL API live-score lookup failed for {mal_id}: {_redact(e)}")
+        return None
+
 def get_mal_rating(title, year=None):
     """
-    Query jikan (unofficial MAL API) and return (rating_str, 'MAL') or None.
+    Resolve the anime via jikan (search + matching), then return
+    (rating_str, 'MAL') using MAL's LIVE `mean` when available, falling back to
+    jikan's cached `score`. Returns None when there's no confident match.
     Matches against every known alternative title (English, Japanese, synonyms,
     titles[] array). Requires year match OR title similarity >= 0.85.
 
@@ -1087,18 +1120,24 @@ def get_mal_rating(title, year=None):
             log(f"MAL match rejected for {title!r}: best='{best.get('title')}', similarity={sim:.2f}")
             return None
 
-        rating = best.get("score")
-        try:
-            val = float(rating)
-        except (TypeError, ValueError):
-            return None
+        mal_id = best.get("mal_id")
+
+        # Prefer MAL's live `mean` (official API); jikan's `score` is a cached
+        # copy that can lag MAL by days. Fall back to jikan's value when the
+        # official API is unconfigured or unreachable.
+        val = get_mal_score_live(mal_id)
+        if val is None:
+            try:
+                val = float(best.get("score"))
+            except (TypeError, ValueError):
+                return None
         if val <= 0:
             return None
 
         # Cache the direct MAL URL (from jikan) or build it from mal_id
         mal_url = best.get("url")
-        if not mal_url and best.get("mal_id"):
-            mal_url = f"https://myanimelist.net/anime/{best['mal_id']}"
+        if not mal_url and mal_id:
+            mal_url = f"https://myanimelist.net/anime/{mal_id}"
         if mal_url:
             _mal_url_cache[_provider_cache_key(title, year)] = mal_url
 
@@ -2498,6 +2537,9 @@ def validate_config():
         fail(f"http  OMDb unreachable: {_redact(e)}")
     probe_any("Kuryana", [f"{u}/search/q/reverse" for u in KURYANA_BASE_URLS])
     probe("Jikan",  f"{JIKAN_BASE_URL}/anime?q=frieren&limit=1")
+    if MAL_CLIENT_ID:
+        probe("MAL API", f"{MAL_API_BASE_URL}/anime/52991?fields=mean",
+              {"X-MAL-CLIENT-ID": MAL_CLIENT_ID})
     if SUBDL_API_KEY:
         probe("SubDL", f"https://api.subdl.com/api/v1/subtitles?api_key={SUBDL_API_KEY}&imdb_id=tt0111161&type=movie")
     if OPENSUBTITLES_API_KEY:

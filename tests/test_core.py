@@ -2315,3 +2315,55 @@ class TestRatingDateStamp:
         got = os.path.getctime(folder)
         sentinel = f._rating_to_datetime(2.0).replace(tzinfo=timezone.utc).timestamp()
         assert abs(got - sentinel) < 5                             # date untouched
+
+
+# ---------- Live MAL score via the official API (Jikan's score can lag) ----------
+
+def _one_response(monkeypatch, resp):
+    """Point f.http() at a stub whose .get() always returns `resp`."""
+    monkeypatch.setattr(f, "http",
+                        lambda: type("S", (), {"get": staticmethod(lambda *a, **k: resp)})())
+
+
+class TestMalLiveScore:
+    def test_none_when_no_client_id(self, monkeypatch):
+        monkeypatch.setattr(f, "MAL_CLIENT_ID", "")
+        assert f.get_mal_score_live(52991) is None
+
+    def test_none_when_no_mal_id(self, monkeypatch):
+        monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
+        assert f.get_mal_score_live(None) is None
+
+    def test_returns_live_mean(self, monkeypatch):
+        monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
+        _one_response(monkeypatch, type("R", (), {"status_code": 200,
+                      "json": staticmethod(lambda: {"id": 52991, "mean": 9.26})})())
+        assert f.get_mal_score_live(52991) == 9.26
+
+    def test_none_on_error_status(self, monkeypatch):
+        monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
+        _one_response(monkeypatch, type("R", (), {"status_code": 403,
+                      "json": staticmethod(lambda: {})})())
+        assert f.get_mal_score_live(52991) is None            # -> caller uses Jikan
+
+    def test_none_when_mean_missing(self, monkeypatch):
+        monkeypatch.setattr(f, "MAL_CLIENT_ID", "cid")
+        _one_response(monkeypatch, type("R", (), {"status_code": 200,
+                      "json": staticmethod(lambda: {"id": 52991})})())  # no "mean"
+        assert f.get_mal_score_live(52991) is None
+
+    def _fake_jikan(self, monkeypatch, cached_score=8.0):
+        resp = type("R", (), {"status_code": 200, "json": staticmethod(lambda: {
+            "data": [{"mal_id": 52991, "title": "Frieren", "score": cached_score,
+                      "year": 2023, "url": "https://myanimelist.net/anime/52991"}]})})()
+        _one_response(monkeypatch, resp)
+
+    def test_rating_prefers_live_over_jikan_cache(self, monkeypatch, clear_env_vars):
+        self._fake_jikan(monkeypatch, cached_score=8.0)       # stale Jikan copy
+        monkeypatch.setattr(f, "get_mal_score_live", lambda mal_id: 9.26)
+        assert f.get_mal_rating("Frieren (2023)", "2023") == ("9.3", "MAL")
+
+    def test_rating_falls_back_to_jikan_when_live_none(self, monkeypatch, clear_env_vars):
+        self._fake_jikan(monkeypatch, cached_score=8.0)
+        monkeypatch.setattr(f, "get_mal_score_live", lambda mal_id: None)
+        assert f.get_mal_rating("Frieren (2023)", "2023") == ("8.0", "MAL")

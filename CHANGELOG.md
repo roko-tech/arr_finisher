@@ -5,6 +5,15 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
 ## Unreleased
 
 ### Added
+- **Live anime scores from MyAnimeList's official API.** Jikan (the unofficial
+  API used to resolve title → anime) serves a *cached* score that can lag MAL by
+  days. `get_mal_rating` now keeps Jikan for the search/matching it's good at,
+  but pulls the actual number from MAL's official API (`get_mal_score_live`:
+  `GET /v2/anime/{id}?fields=mean`, `X-MAL-CLIENT-ID` header — public reads need
+  no OAuth). Falls back to Jikan's cached score when `MAL_CLIENT_ID` is unset or
+  the API is unreachable, so it degrades gracefully. Mirrors the IMDb pattern
+  (GraphQL live → OMDb fallback). New optional env var `MAL_CLIENT_ID`; added to
+  `--validate`'s connectivity probes.
 - **Twitter shortcut searches an anime's original/alternate titles too.** For
   anime, the `Twitter.lnk` search now covers the English/folder title *plus* the
   show's original and alternate titles — e.g. *Koukaku Kidoutai* for *Ghost in

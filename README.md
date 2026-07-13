@@ -114,6 +114,7 @@ variables override the file.
 | `SEARCH_LANGUAGE` | `ar` | ISO code (`ar`, `en`, `ja`, …) used by the Twitter hashtag filter and OpenSubtitles search URL |
 | `KURYANA_BASE_URL` | `https://kuryana.tbdh.app` | Self-host or alternate mirror |
 | `JIKAN_BASE_URL` | `https://api.jikan.moe/v4` | Self-host or alternate mirror |
+| `MAL_CLIENT_ID` | — | Client ID from MAL → Preferences → API (public reads only, no OAuth). Fetches an anime's **live** score from MyAnimeList's official API instead of Jikan's cached copy, which can lag by days. Falls back to Jikan when unset |
 | `IMDB_GRAPHQL_URL` | `https://caching.graphql.imdb.com/` | Override if IMDb ever moves the endpoint |
 | `ARR_FINISHER_LOG_LEVEL` | `INFO` | Set to `DEBUG` for permanently-verbose logs |
 | `ARR_FINISHER_LOG_DIR` | repo dir | Where to write `arr_finisher.log` (falls back to `%TEMP%`) |
