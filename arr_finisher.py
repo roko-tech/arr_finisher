@@ -2249,6 +2249,15 @@ def _process(service, path, force_refresh=False):
     if (RATING_ONLY and rating_key and not force_refresh
             and _has_rating_suffix(os.path.basename(path))
             and _rating_cache_is_fresh(rating_key)):
+        # Skip the expensive, networked rating re-fetch — but still sync the
+        # cheap, offline date-sort stamp from the current suffix. Otherwise a
+        # folder rated before it was ever date-stamped stays unstamped until its
+        # cache expires (up to the TTL), leaving it mis-sorted in Explorer.
+        # Idempotent: re-writes the same date when it's already correct.
+        if ENABLE_RATING_DATE_SORT and not DRY_RUN:
+            r = _parse_rating_value(os.path.basename(path))
+            if r is not None:
+                _set_creation_time(path, _rating_to_datetime(r))
         log_debug(f"Cache fresh, skipping {title or path}")
         return
 

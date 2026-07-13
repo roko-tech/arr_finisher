@@ -40,7 +40,10 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
   automatically (`ENABLE_RATING_DATE_SORT`, default on); `--stamp-dates`
   backfills an existing library in one offline pass (reads ratings from folder
   names, no API calls). Helpers: `_rating_to_datetime`, `_set_creation_time`
-  (ctypes `SetFileTime` on a directory handle), `_parse_rating_value`.
+  (ctypes `SetFileTime` on a directory handle), `_parse_rating_value`. The
+  nightly sweep also syncs the stamp on cache-fresh, already-rated folders it
+  skips for the network re-fetch — otherwise a folder rated before it was ever
+  stamped stayed mis-sorted until its rating cache expired.
 - `--force` flag for manual mode (`--service` + `--path`): rewrite folder icon,
   shortcuts, and tooltip even when they're already up to date. Bypasses the
   idempotency skips that otherwise make a re-run of an unchanged folder a no-op.

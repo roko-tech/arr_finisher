@@ -2274,6 +2274,29 @@ class TestRatingDateStamp:
         assert abs(got - expected) < 5                     # re-stamped to 7.5's date
 
     @pytest.mark.skipif(os.name != "nt", reason="creation time is Windows-only")
+    def test_sweep_stamps_cache_fresh_folder(self, staging, make_series, patch_providers, monkeypatch):
+        """A rated, cache-fresh folder is skipped for the (networked) rating
+        re-fetch — but the sweep must still sync its offline date stamp, or a
+        folder rated before it was ever stamped stays mis-sorted until its cache
+        expires (the Sparks-of-Tomorrow gap)."""
+        import time
+        from datetime import timezone
+        folder = make_series("Sparks (2026) [IMDb 8.9]")   # rated, real (today) ctime
+        monkeypatch.setattr(f, "RATING_ONLY", True)
+        monkeypatch.setattr(f, "_rating_cache",
+                            {"tt89": {"checked_at": time.time(), "rating": "8.9", "source": "IMDb"}})
+        os.environ.update({
+            "Sonarr_Series_Id": "89", "Sonarr_Series_ImdbId": "tt89",
+            "Sonarr_Series_Title": "Sparks (2026)", "Sonarr_Series_Year": "2026",
+            "Sonarr_OriginalLanguage": "English",
+        })
+        f.process_sonarr(folder)
+        assert os.path.isdir(folder)                        # skipped, not renamed
+        got = os.path.getctime(folder)
+        expected = f._rating_to_datetime(8.9).replace(tzinfo=timezone.utc).timestamp()
+        assert abs(got - expected) < 5                      # stamped despite the skip
+
+    @pytest.mark.skipif(os.name != "nt", reason="creation time is Windows-only")
     def test_rollback_keeps_old_creation_date(self, staging, make_series, patch_providers, clear_env_vars):
         """On a rolled-back rename (API rejects the path change) the folder keeps
         its old name AND its old date — the stamp is gated on `committed`."""
