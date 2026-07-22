@@ -112,7 +112,8 @@ except (TypeError, ValueError):
 ENABLE_SHORTCUT_IMDB          = True
 ENABLE_SHORTCUT_PARENTAL      = True
 ENABLE_SHORTCUT_LETTERBOXD    = True
-ENABLE_SHORTCUT_TVTIME        = True
+ENABLE_SHORTCUT_TRAKT         = True
+ENABLE_SHORTCUT_SIMKL         = True
 ENABLE_SHORTCUT_TWITTER       = True
 ENABLE_SHORTCUT_SUBTITLES     = True   # Combined Subtitle.vbs (SubDL + Subsource + OpenSubtitles)
 ENABLE_SHORTCUT_MYDRAMALIST   = True   # Auto-detected: only added for Korean titles
@@ -146,6 +147,12 @@ KURYANA_BASE_URLS = [
 # score via keyless AniList — so an anime missing from the map falls to IMDb.
 MAL_CLIENT_ID    = _require_env("MAL_CLIENT_ID")
 MAL_API_BASE_URL = _require_env("MAL_API_BASE_URL") or "https://api.myanimelist.net/v2"
+
+# Public application client IDs. They let shortcut generation resolve external
+# TVDB/TMDB IDs to exact Trakt/Simkl title pages. No client secret or user token
+# is needed; when either ID is unset or a lookup fails, shortcuts use search.
+TRAKT_CLIENT_ID = _require_env("TRAKT_CLIENT_ID")
+SIMKL_CLIENT_ID = _require_env("SIMKL_CLIENT_ID")
 
 # Fribb/anime-lists: a community ID cross-map (TheTVDB / TMDB / IMDb -> MAL).
 # Downloaded once and cached locally (ANIME_MAP_TTL_DAYS), so anime resolve to a
@@ -413,7 +420,8 @@ def _redact(s):
         return s
     text = _SECRET_PARAM_RE.sub(r'\1=<redacted>', text)
     for secret in (OMDB_API_KEY, SUBDL_API_KEY, OPENSUBTITLES_API_KEY,
-                   SONARR_API_KEY, RADARR_API_KEY):
+                   SONARR_API_KEY, RADARR_API_KEY, TRAKT_CLIENT_ID,
+                   SIMKL_CLIENT_ID):
         if secret and len(secret) > 3:
             text = text.replace(secret, "<redacted>")
     return text
@@ -1932,6 +1940,71 @@ def _anime_alt_titles(sonarr_alts, imdb_id):
             out.append(t)
     return out
 
+
+def _tracker_query(title, year=None):
+    clean_title = re.sub(r'\s*\(\d{4}\)$', '', title or '').strip()
+    return " ".join(part for part in (clean_title, str(year or "").strip()) if part)
+
+
+def get_trakt_web_url(service, external_id, title, year=None):
+    """Resolve a TVDB/TMDB id to an exact Trakt page; fall back to search."""
+    query = quote(_tracker_query(title, year))
+    fallback = f"https://app.trakt.tv/search?query={query}"
+    if not (TRAKT_CLIENT_ID and external_id):
+        return fallback
+    id_source = "tvdb" if service == "sonarr" else "tmdb"
+    media_type = "show" if service == "sonarr" else "movie"
+    try:
+        r = http().get(
+            f"https://api.trakt.tv/search/{id_source}/{quote(str(external_id), safe='')}",
+            params={"type": media_type},
+            headers={"trakt-api-version": "2", "trakt-api-key": TRAKT_CLIENT_ID},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            for result in r.json() or []:
+                item = result.get(media_type) or {}
+                slug = (item.get("ids") or {}).get("slug")
+                if slug:
+                    section = "shows" if media_type == "show" else "movies"
+                    return f"https://app.trakt.tv/{section}/{quote(str(slug), safe='-')}"
+        log_debug(f"Trakt direct-link lookup returned {r.status_code} for {title!r}; using search")
+    except Exception as e:
+        log_debug(f"Trakt direct-link lookup failed for {title!r}: {_redact(e)}; using search")
+    return fallback
+
+
+def get_simkl_web_url(service, external_id, title, year=None, is_anime=False):
+    """Resolve a TVDB/TMDB id to an exact Simkl page; fall back to search."""
+    simkl_type = "anime" if is_anime else ("movies" if service == "radarr" else "tv")
+    query = quote(_tracker_query(title, year))
+    fallback = f"https://simkl.com/search/?type={simkl_type}&q={query}"
+    if not (SIMKL_CLIENT_ID and external_id):
+        return fallback
+    id_source = "tvdb" if service == "sonarr" else "tmdb"
+    try:
+        r = http().get(
+            "https://api.simkl.com/search/id",
+            params={id_source: str(external_id), "client_id": SIMKL_CLIENT_ID},
+            headers={"simkl-api-key": SIMKL_CLIENT_ID},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            preferred = "anime" if is_anime else ("movie" if service == "radarr" else "show")
+            results = r.json() or []
+            results.sort(key=lambda item: 0 if str(item.get("type") or "").lower() == preferred else 1)
+            for result in results:
+                simkl_id = (result.get("ids") or {}).get("simkl")
+                if not simkl_id:
+                    continue
+                result_type = str(result.get("type") or preferred).lower()
+                section = "anime" if result_type == "anime" else ("movies" if result_type == "movie" else "tv")
+                return f"https://simkl.com/{section}/{quote(str(simkl_id), safe='')}/"
+        log_debug(f"Simkl direct-link lookup returned {r.status_code} for {title!r}; using search")
+    except Exception as e:
+        log_debug(f"Simkl direct-link lookup failed for {title!r}: {_redact(e)}; using search")
+    return fallback
+
 def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_korean=False, is_anime=False, year=None, alt_titles=None):
     if not ENABLE_CREATE_SHORTCUTS:
         return
@@ -1961,8 +2034,25 @@ def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_k
                     log_err(f"Could not remove {fname} for regeneration: {e}")
             log("Regenerating all shortcuts in Links folder")
 
+    # One-time migration for existing folders: TV Time shut down in July 2026.
+    # Remove its dead shortcut even during a normal idempotent post-import run.
+    retired_tvtime = os.path.join(links_dir, "TVTime.lnk")
+    if os.path.exists(retired_tvtime):
+        if DRY_RUN:
+            log("[DRY RUN] Would remove retired shortcut: TVTime.lnk")
+        else:
+            try:
+                os.remove(retired_tvtime)
+                log("Removed retired shortcut: TVTime.lnk")
+            except OSError as e:
+                log_err(f"Could not remove retired TVTime.lnk: {e}")
+
     def make_link(name, url_or_path):
         _write_lnk(os.path.join(links_dir, f"{name}.lnk"), url_or_path, name)
+
+    def needs_refresh(name):
+        return (FORCE_REGENERATE_SHORTCUTS or FORCE_REBUILD
+                or not os.path.exists(os.path.join(links_dir, f"{name}.lnk")))
 
     if imdb_id and ENABLE_SHORTCUT_IMDB:
         make_link("IMDb", f"https://www.imdb.com/title/{imdb_id}/")
@@ -2045,13 +2135,16 @@ def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_k
         tmdb_id = tmdb_or_tvdb_id
         if tmdb_id and ENABLE_SHORTCUT_LETTERBOXD:
             make_link("Letterboxd", f"https://letterboxd.com/tmdb/{tmdb_id}/")
-        if tmdb_id and ENABLE_SHORTCUT_TVTIME:
-            make_link("TVTime", f"https://app.tvtime.com/movie/{tmdb_id}")
 
-    if service == "sonarr":
-        tvdb_id = tmdb_or_tvdb_id
-        if tvdb_id and ENABLE_SHORTCUT_TVTIME:
-            make_link("TVTime", f"https://app.tvtime.com/series/{tvdb_id}/episodes")
+    # TV Time shut down in July 2026. Resolve exact Trakt/Simkl pages through
+    # their public APIs when client IDs are configured; search remains the safe
+    # fallback for missing titles, missing credentials, or provider outages.
+    if title:
+        if ENABLE_SHORTCUT_TRAKT and needs_refresh("Trakt"):
+            make_link("Trakt", get_trakt_web_url(service, tmdb_or_tvdb_id, title, year))
+        if ENABLE_SHORTCUT_SIMKL and needs_refresh("Simkl"):
+            make_link("Simkl", get_simkl_web_url(
+                service, tmdb_or_tvdb_id, title, year, is_anime=is_anime))
 
     # MyDramaList shortcut (Korean titles only) — applies to both Sonarr and Radarr.
     # Use the direct show-page URL if get_mdl_rating cached one, else fall back to search.
@@ -2641,7 +2734,7 @@ def validate_config():
     # icons (SubDL.ico / Subsource.ico in the repo are legacy assets from when
     # those providers had their own .lnk — today they're only opened from
     # within Subtitle.vbs, which uses Subtitle.ico).
-    expected_icons = ["IMDb", "Parents guide", "Twitter", "TVTime", "Letterboxd",
+    expected_icons = ["IMDb", "Parents guide", "Twitter", "Trakt", "Simkl", "Letterboxd",
                        "Subtitle", "MyDramaList", "MyAnimeList"]
     missing_icons = [i for i in expected_icons if not os.path.isfile(os.path.join(ICONS_DIR, f"{i}.ico"))]
     if not missing_icons:

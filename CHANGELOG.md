@@ -78,6 +78,12 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
   the old Creator.exe `-h` produced — opt-in, without the aggressive default.
 
 ### Changed
+- **Trakt and Simkl replace TV Time shortcuts.** TV Time shut down on July 15,
+  2026. Sonarr and Radarr folders now get title-and-year searches on both active
+  services; Simkl searches are scoped to anime, TV, or movies. Optional public
+  `TRAKT_CLIENT_ID` / `SIMKL_CLIENT_ID` values resolve TVDB/TMDB IDs to exact
+  title pages, with those searches retained as the outage/missing-title fallback.
+  Existing `TVTime.lnk` files are removed on the next normal processing pass.
 - **Folder icons are now generated natively** — the external Folder-Icon-Creator
   binary (`Creator.exe`) is no longer required or invoked. `folder.ico` is built
   with Pillow (poster resized to fit 256×256, centered on a transparent canvas,

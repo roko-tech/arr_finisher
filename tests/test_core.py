@@ -382,6 +382,28 @@ class TestDirectLinks:
             pythoncom.CoUninitialize()
             f._mal_url_cache.clear()
 
+    def test_watch_trackers_replace_tvtime_for_anime_without_imdb(
+            self, staging, make_series, patch_providers, monkeypatch):
+        folder = make_series("Above Myriads (2026)")
+        shortcuts = {}
+        monkeypatch.setattr(
+            f, "_write_lnk",
+            lambda path, target, name: shortcuts.__setitem__(os.path.basename(path), target))
+        os.environ.update({
+            "Sonarr_Series_Id": "778", "Sonarr_Series_ImdbId": "",
+            "Sonarr_Series_TvdbId": "479068",
+            "Sonarr_Series_Title": "Above Myriads (2026)",
+            "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
+        })
+        f.process_sonarr(folder)
+
+        assert "TVTime.lnk" not in shortcuts
+        assert "MyAnimeList.lnk" in shortcuts
+        assert shortcuts["Trakt.lnk"] == (
+            "https://app.trakt.tv/search?query=Above%20Myriads%202026")
+        assert shortcuts["Simkl.lnk"] == (
+            "https://simkl.com/search/?type=anime&q=Above%20Myriads%202026")
+
     def _read_twitter_args(self, folder_with_suffix):
         import win32com.client, pythoncom
         from urllib.parse import unquote
@@ -538,6 +560,101 @@ class TestDirectLinks:
             assert "search?" in lnk.Arguments
         finally:
             pythoncom.CoUninitialize()
+
+
+# ---------- Trakt / Simkl direct-link resolution ----------
+
+class TestTrackerDirectLinks:
+    class Response:
+        status_code = 200
+
+        def __init__(self, data):
+            self.data = data
+
+        def json(self):
+            return self.data
+
+    def test_trakt_tvdb_resolves_exact_show_page(self, monkeypatch):
+        response = self.Response([{
+            "type": "show",
+            "show": {"ids": {"slug": "above-myriads", "tvdb": 479068}},
+        }])
+        monkeypatch.setattr(f, "TRAKT_CLIENT_ID", "public-client-id")
+        monkeypatch.setattr(f, "http", lambda: type("Http", (), {"get": lambda *a, **k: response})())
+        assert f.get_trakt_web_url(
+            "sonarr", "479068", "Above Myriads (2026)", "2026"
+        ) == "https://app.trakt.tv/shows/above-myriads"
+
+    def test_simkl_prefers_exact_anime_page(self, monkeypatch):
+        response = self.Response([
+            {"type": "show", "ids": {"simkl": 1}},
+            {"type": "anime", "ids": {"simkl": 3152182}},
+        ])
+        monkeypatch.setattr(f, "SIMKL_CLIENT_ID", "public-client-id")
+        monkeypatch.setattr(f, "http", lambda: type("Http", (), {"get": lambda *a, **k: response})())
+        assert f.get_simkl_web_url(
+            "sonarr", "479068", "Above Myriads (2026)", "2026", is_anime=True
+        ) == "https://simkl.com/anime/3152182/"
+
+    def test_missing_client_ids_use_typed_search(self, monkeypatch):
+        monkeypatch.setattr(f, "TRAKT_CLIENT_ID", "")
+        monkeypatch.setattr(f, "SIMKL_CLIENT_ID", "")
+        assert f.get_trakt_web_url(
+            "radarr", "27205", "Inception (2010)", "2010"
+        ) == "https://app.trakt.tv/search?query=Inception%202010"
+        assert f.get_simkl_web_url(
+            "radarr", "27205", "Inception (2010)", "2010"
+        ) == "https://simkl.com/search/?type=movies&q=Inception%202010"
+
+
+class TestRetiredTVTimeMigration:
+    def test_normal_run_removes_retired_shortcut(
+            self, tmp_path, patch_providers, monkeypatch):
+        folder = tmp_path / "Show (2026)"
+        links = folder / "Links"
+        links.mkdir(parents=True)
+        retired = links / "TVTime.lnk"
+        retired.write_text("old")
+        monkeypatch.setattr(f, "_write_lnk", lambda *a, **k: None)
+
+        f.create_shortcuts("sonarr", str(folder), "", "123", "Show (2026)", year="2026")
+
+        assert not retired.exists()
+
+    def test_dry_run_keeps_retired_shortcut(
+            self, tmp_path, patch_providers, monkeypatch):
+        folder = tmp_path / "Show (2026)"
+        links = folder / "Links"
+        links.mkdir(parents=True)
+        retired = links / "TVTime.lnk"
+        retired.write_text("old")
+        monkeypatch.setattr(f, "DRY_RUN", True)
+        monkeypatch.setattr(f, "_write_lnk", lambda *a, **k: None)
+
+        f.create_shortcuts("sonarr", str(folder), "", "123", "Show (2026)", year="2026")
+
+        assert retired.exists()
+
+    def test_existing_tracker_shortcuts_do_not_repeat_api_lookups(
+            self, tmp_path, patch_providers, monkeypatch):
+        folder = tmp_path / "Show (2026)"
+        links = folder / "Links"
+        links.mkdir(parents=True)
+        (links / "Trakt.lnk").write_text("existing")
+        (links / "Simkl.lnk").write_text("existing")
+        called = []
+        monkeypatch.setattr(f, "get_trakt_web_url", lambda *a, **k: called.append("trakt"))
+        monkeypatch.setattr(f, "get_simkl_web_url", lambda *a, **k: called.append("simkl"))
+        for flag in (
+                "ENABLE_SHORTCUT_IMDB", "ENABLE_SHORTCUT_PARENTAL",
+                "ENABLE_SHORTCUT_LETTERBOXD", "ENABLE_SHORTCUT_TWITTER",
+                "ENABLE_SHORTCUT_SUBTITLES", "ENABLE_SHORTCUT_MYDRAMALIST",
+                "ENABLE_SHORTCUT_MYANIMELIST"):
+            monkeypatch.setattr(f, flag, False)
+
+        f.create_shortcuts("sonarr", str(folder), "", "123", "Show (2026)", year="2026")
+
+        assert called == []
 
 
 # ---------- Sonarr series-wide alternate titles (Twitter search source) ----------
@@ -2000,9 +2117,14 @@ class TestSweepForceRefresh:
 # ---------- I2: Radarr end-to-end flow ----------
 
 class TestRadarrProcess:
-    def test_movie_renamed_with_letterboxd_and_tvtime(self, staging, make_series,
-                                                      patch_providers, clear_env_vars):
+    def test_movie_renamed_with_letterboxd_trakt_and_simkl(self, staging, make_series,
+                                                           patch_providers, clear_env_vars,
+                                                           monkeypatch):
         folder = make_series("Inception (2010)", files=("movie.mkv",))
+        shortcuts = {}
+        monkeypatch.setattr(
+            f, "_write_lnk",
+            lambda path, target, name: shortcuts.__setitem__(os.path.basename(path), target))
         patch_providers["imdb_rating"] = "8.8"
         os.environ.update({
             "Radarr_Movie_Id": "10", "Radarr_Movie_ImdbId": "ttincept",
@@ -2012,8 +2134,10 @@ class TestRadarrProcess:
         f.process_radarr(folder)
         new = folder + " [IMDb 8.8]"
         assert os.path.isdir(new)
-        assert os.path.isfile(os.path.join(new, "Links", "Letterboxd.lnk"))
-        assert os.path.isfile(os.path.join(new, "Links", "TVTime.lnk"))
+        assert "Letterboxd.lnk" in shortcuts
+        assert "Trakt.lnk" in shortcuts
+        assert "Simkl.lnk" in shortcuts
+        assert "TVTime.lnk" not in shortcuts
 
 
 # ---------- I2: rollback double-failure (the desync audit trail) ----------

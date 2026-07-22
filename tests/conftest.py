@@ -71,6 +71,16 @@ def patch_providers(monkeypatch):
     monkeypatch.setattr(f, "get_mal_rating",        lambda title, year=None, **kw: patches["mal_rating"])
     monkeypatch.setattr(f, "get_subdl_web_url",     lambda *a, **kw: patches["subdl_url"])
     monkeypatch.setattr(f, "get_opensubtitles_web_url", lambda *a, **kw: patches["opensub_url"])
+    monkeypatch.setattr(
+        f, "get_trakt_web_url",
+        lambda service, external_id, title, year=None:
+            f"https://app.trakt.tv/search?query={f.quote(f._tracker_query(title, year))}")
+    monkeypatch.setattr(
+        f, "get_simkl_web_url",
+        lambda service, external_id, title, year=None, is_anime=False:
+            (f"https://simkl.com/search/?type="
+             f"{'anime' if is_anime else ('movies' if service == 'radarr' else 'tv')}"
+             f"&q={f.quote(f._tracker_query(title, year))}"))
     monkeypatch.setattr(f, "get_omdb_plot",         lambda imdb_id: patches["omdb_plot"])
     monkeypatch.setattr(f, "sonarr_update_path_via_put", lambda *a, **kw: patches["sonarr_put_ok"])
     monkeypatch.setattr(f, "radarr_update_path_via_put", lambda *a, **kw: patches["radarr_put_ok"])

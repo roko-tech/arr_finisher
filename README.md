@@ -31,7 +31,7 @@ Then in Sonarr/Radarr: **Settings → Connect → Custom Script**, point at
 |---|---|
 | **Folder icon from the show's poster** | Generates `folder.ico` natively (Pillow + Windows shell APIs) — a port of [maforget/Folder-Icon-Creator](https://github.com/maforget/Folder-Icon-Creator), the original motivation for this project |
 | **Rating suffix in folder name** | `[IMDb 8.6]`, `[MDL 7.5]`, or `[MAL 9.3]` — picks the best source automatically (see below) |
-| **`Links/` subfolder with shortcuts** | IMDb, Parents Guide, TVTime, Letterboxd, MyDramaList, MyAnimeList, Twitter, combined Subtitle (SubDL + Subsource + OpenSubtitles) |
+| **`Links/` subfolder with shortcuts** | IMDb, Parents Guide, Trakt, Simkl, Letterboxd, MyDramaList, MyAnimeList, Twitter, combined Subtitle (SubDL + Subsource + OpenSubtitles) |
 | **Explorer tooltip** | OMDb plot summary + rating shown on hover, via `desktop.ini` `InfoTip` |
 | **Sonarr/Radarr path sync** | Folder rename is mirrored via API, with rollback on API failure. Every rollback is journaled to `.rollbacks.log` (`OK` when the disk was restored; `FAIL` for the rare double-failure where disk and service are left out of sync). Run `--check-rollbacks` to surface any `FAIL` entries |
 
@@ -115,6 +115,8 @@ variables override the file.
 | `SEARCH_LANGUAGE` | `ar` | ISO code (`ar`, `en`, `ja`, …) used by the Twitter hashtag filter and OpenSubtitles search URL |
 | `KURYANA_BASE_URL` | `https://kuryana.tbdh.app` | Self-host or alternate mirror |
 | `MAL_CLIENT_ID` | — | Client ID from MAL → Preferences → API (public reads only, no OAuth). Fetches an anime's **live** `mean` score from MyAnimeList's official API. Strongly recommended; when unset, anime scoring degrades to the keyless AniList fallback (a different 0-10 scale) |
+| `TRAKT_CLIENT_ID` | — | Public Trakt application client ID. Resolves TVDB/TMDB IDs to exact Trakt title pages; shortcuts fall back to title-and-year search when unset or unavailable |
+| `SIMKL_CLIENT_ID` | — | Public Simkl application client ID. Resolves TVDB/TMDB IDs to exact Simkl title pages; shortcuts fall back to typed anime/TV/movie search when unset or unavailable |
 | `FRIBB_ANIME_LIST_URL` | Fribb `anime-list-full.json` | The TVDB/TMDB/IMDb→MAL cross-map, downloaded once and cached in `.anime_map_cache.json`. Override only to self-host/mirror |
 | `ARR_FINISHER_ANIME_MAP_TTL_DAYS` | `7` | How long the cached anime ID map stays fresh before it's re-downloaded |
 | `ANILIST_API_URL` | `https://graphql.anilist.co` | Keyless anime-score fallback (queried by MAL id). Override only to self-host |
@@ -243,7 +245,7 @@ python arr_finisher.py --verbose                                   # include DEB
   [OK ] env  OPENSUBTITLES_API_KEY is set
   [OK ] module  pywin32 available
   [OK ] module  Pillow available (11.3.0)
-  [OK ] icons  all 8 icon files present
+  [OK ] icons  all 9 icon files present
   [OK ] http  Sonarr reachable (200)
   [OK ] http  Radarr reachable (200)
   [OK ] http  IMDb GraphQL reachable
@@ -335,7 +337,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the version history.
 - **[MyAnimeList API](https://myanimelist.net/apiconfig/references/api/v2)** — live anime scores. **[Fribb/anime-lists](https://github.com/Fribb/anime-lists)** (built on [manami-project](https://github.com/manami-project/anime-offline-database) + [Anime-Lists](https://github.com/Anime-Lists/anime-lists)) — the TVDB/TMDB/IMDb→MAL id cross-map. **[AniList](https://anilist.co)** — keyless score fallback.
 - **[OMDb](https://www.omdbapi.com)** — ratings + plot summaries.
 - **[SubDL](https://subdl.com)** and **[OpenSubtitles](https://www.opensubtitles.com)** — direct subtitle URL resolution for the combined Subtitle shortcut.
-- Sites linked from the generated shortcuts: **[IMDb](https://www.imdb.com)**, **[Letterboxd](https://letterboxd.com)**, **[TVTime](https://www.tvtime.com)**, **[Subsource](https://subsource.net)**.
+- Sites linked from the generated shortcuts: **[IMDb](https://www.imdb.com)**, **[Letterboxd](https://letterboxd.com)**, **[Trakt](https://trakt.tv)**, **[Simkl](https://simkl.com)**, **[Subsource](https://subsource.net)**.
 
 ## License
 
