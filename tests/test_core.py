@@ -404,16 +404,22 @@ class TestDirectLinks:
         assert shortcuts["Simkl.lnk"] == (
             "https://simkl.com/search/?type=anime&q=Above%20Myriads%202026")
 
-    def _read_twitter_args(self, folder_with_suffix):
+    def _read_twitter_link(self, folder_with_suffix):
         import win32com.client, pythoncom
-        from urllib.parse import unquote
         pythoncom.CoInitialize()
         try:
             lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(
                 os.path.join(folder_with_suffix, "Links", "Twitter.lnk"))
-            return unquote(lnk.Arguments)
+            return lnk.TargetPath, lnk.Arguments
         finally:
             pythoncom.CoUninitialize()
+
+    def _read_twitter_raw_args(self, folder_with_suffix):
+        return self._read_twitter_link(folder_with_suffix)[1]
+
+    def _read_twitter_args(self, folder_with_suffix):
+        from urllib.parse import unquote
+        return unquote(self._read_twitter_raw_args(folder_with_suffix))
 
     def test_twitter_uses_sonarr_alt_titles(self, staging, make_series, patch_providers):
         """Primary source: Sonarr's series-wide alternate titles. When present,
@@ -512,8 +518,8 @@ class TestDirectLinks:
         assert "SHOULD_NOT_APPEAR" not in args and "ALSO_NOT_APPEAR" not in args
 
     def test_twitter_query_length_capped(self, staging, make_series, patch_providers):
-        """An alias-rich anime must not overflow WScript's ~1023-char Arguments
-        limit — trailing terms are dropped and the query stays well-formed."""
+        """An alias-rich anime must not overflow WScript's ~1023-char limit
+        — trailing terms are dropped and the query stays well-formed."""
         from urllib.parse import unquote
         folder = make_series("Overloaded Anime (2026)")
         patch_providers["mal_rating"] = ("8.0", "MAL")
@@ -525,19 +531,41 @@ class TestDirectLinks:
             "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
         })
         f.process_sonarr(folder)
-        import win32com.client, pythoncom
-        pythoncom.CoInitialize()
-        try:
-            lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(
-                os.path.join(folder + " [MAL 8.0]", "Links", "Twitter.lnk"))
-            raw = lnk.Arguments
-            assert len(raw) <= 1023            # would be silently truncated above this
-            dec = unquote(raw)
-            assert dec.count("(") == dec.count(")")           # not severed mid-clause
-            assert '"Overloaded Anime"' in dec                 # primary title kept
-            assert dec.rstrip('"').endswith(f"lang:{f.SEARCH_LANGUAGE}")  # filter intact
-        finally:
-            pythoncom.CoUninitialize()
+        raw = self._read_twitter_raw_args(folder + " [MAL 8.0]")
+        assert len(raw) <= 1023
+        dec = unquote(raw)
+        assert dec.count("(") == dec.count(")")           # not severed mid-clause
+        assert '"Overloaded Anime"' in dec                 # primary title kept
+        assert dec.rstrip('"').endswith(f"lang:{f.SEARCH_LANGUAGE}")  # filter intact
+
+    def test_twitter_long_title_uses_rundll32_without_dropping_terms(
+            self, staging, make_series, patch_providers):
+        """Long queries must bypass explorer.exe and retain both forms of every
+        title instead of dropping the final alternate-title phrase."""
+        from urllib.parse import unquote
+        folder = make_series(
+            "The Exiled Heavy Knight Knows How to Game the System (2026)")
+        patch_providers["mal_rating"] = ("6.9", "MAL")
+        patch_providers["sonarr_alt_titles"] = [
+            "Tsuihou sareta Tensei Juukishi wa Game Chishiki de Musou suru"]
+        os.environ.update({
+            "Sonarr_Series_Id": "10", "Sonarr_Series_ImdbId": "tt10",
+            "Sonarr_Series_Title":
+                "The Exiled Heavy Knight Knows How to Game the System (2026)",
+            "Sonarr_Series_Year": "2026", "Sonarr_Series_Type": "anime",
+        })
+
+        f.process_sonarr(folder)
+        target, raw = self._read_twitter_link(folder + " [MAL 6.9]")
+        assert os.path.basename(target).lower() == "rundll32.exe"
+        assert raw.startswith('url.dll,FileProtocolHandler "https://x.com/search?q=')
+        assert len(raw) <= 1023
+        args = unquote(raw)
+        assert args.count("(") == args.count(")")
+        assert '"The Exiled Heavy Knight Knows How to Game the System"' in args
+        assert "#TsuihousaretaTenseiJuukishiwaGameChishikideMusousuru" in args
+        assert '"Tsuihou sareta Tensei Juukishi wa Game Chishiki de Musou suru"' in args
+        assert args.rstrip('"').endswith(f"lang:{f.SEARCH_LANGUAGE}")
 
     def test_falls_back_to_search_when_uncached(self, staging, make_series, patch_providers):
         folder = make_series("Unknown Korean (2025)")

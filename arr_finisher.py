@@ -174,10 +174,10 @@ ANILIST_API_URL = _require_env("ANILIST_API_URL") or "https://graphql.anilist.co
 # OpenSubtitles listings. Falls back to "ar" if unset for backward compat.
 SEARCH_LANGUAGE = (_require_env("SEARCH_LANGUAGE") or "ar").strip().lower()
 
-# Max length of the URL-encoded Twitter search query. The shortcut target is
-# `"https://x.com/search?q=<query>"` (~25 chars of wrapper); WScript.Shell
-# silently truncates a .lnk's Arguments at ~1023 chars, so keep the query well
-# under that. create_shortcuts drops trailing alt-title terms to stay within it.
+# Max length of the URL-encoded Twitter search query. Twitter shortcuts use
+# rundll32 instead of explorer.exe so long URLs are preserved; WScript.Shell
+# still truncates .lnk arguments at ~1023 chars. create_shortcuts drops trailing
+# alt-title terms before the full launcher arguments can reach that boundary.
 _TWITTER_QUERY_MAX = 950
 
 # --- SubDL Configuration ---
@@ -1840,8 +1840,13 @@ def _write_lnk(path, target, name):
         shell = win32com.client.Dispatch("WScript.Shell")
         shortcut = shell.CreateShortcut(path)
         if str(target).lower().startswith("http"):
-            shortcut.TargetPath = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "explorer.exe")
-            shortcut.Arguments = f'"{target}"'
+            windir = os.environ.get("WINDIR", r"C:\Windows")
+            if name == "Twitter":
+                shortcut.TargetPath = os.path.join(windir, "System32", "rundll32.exe")
+                shortcut.Arguments = f'url.dll,FileProtocolHandler "{target}"'
+            else:
+                shortcut.TargetPath = os.path.join(windir, "explorer.exe")
+                shortcut.Arguments = f'"{target}"'
             shortcut.WorkingDirectory = os.path.dirname(path)
         else:
             shortcut.TargetPath = target
@@ -2113,9 +2118,8 @@ def create_shortcuts(service, folder_path, imdb_id, tmdb_or_tvdb_id, title, is_k
                     oc = f"({' OR '.join(terms)})" if len(terms) > 1 else terms[0]
                     return quote(f"{oc} lang:{SEARCH_LANGUAGE}")
 
-                # Cap the encoded query so the final .lnk target stays under
-                # WScript.Shell's ~1023-char Arguments limit (it truncates
-                # silently, which would sever the closing paren + lang filter).
+                # Cap the encoded query before WScript.Shell's ~1023-char
+                # Arguments limit can sever the closing paren + lang filter.
                 # CJK titles URL-encode to 9 chars each, so an alias-rich anime
                 # can blow past it — drop trailing alt-title terms until it fits,
                 # always keeping the primary title's terms (they come first).
