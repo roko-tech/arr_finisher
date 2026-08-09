@@ -1188,6 +1188,14 @@ class _FakeHttp:
 
 
 class TestGraphQLRating:
+    def test_sends_imdb_referer(self, monkeypatch):
+        body = {"data": {"title": {"ratingsSummary": {"aggregateRating": 8.3}}}}
+        client = _FakeHttp(status=200, body=body)
+        monkeypatch.setattr(f, "http", client)
+
+        assert f.get_imdb_rating_from_graphql("tt12042730") == "8.3"
+        assert client.last["headers"]["Referer"] == "https://www.imdb.com/"
+
     def test_returns_formatted_rating(self, monkeypatch):
         body = {"data": {"title": {"ratingsSummary": {"aggregateRating": 8.3}}}}
         monkeypatch.setattr(f, "http", _FakeHttp(status=200, body=body))
@@ -1216,6 +1224,19 @@ class TestGraphQLRating:
     def test_empty_imdb_id_returns_na(self):
         assert f.get_imdb_rating_from_graphql("") == "N/A"
         assert f.get_imdb_rating_from_graphql(None) == "N/A"
+
+
+class TestGraphQLOriginalTitle:
+    def test_sends_imdb_referer(self, monkeypatch):
+        body = {"data": {"title": {
+            "titleText": {"text": "Daemons of the Shadow Realm"},
+            "originalTitleText": {"text": "Yomi no Tsugai"},
+        }}}
+        client = _FakeHttp(status=200, body=body)
+        monkeypatch.setattr(f, "http", client)
+
+        assert f.get_imdb_original_title("tt28506314") == "Yomi no Tsugai"
+        assert client.last["headers"]["Referer"] == "https://www.imdb.com/"
 
 
 class TestGetImdbRating:

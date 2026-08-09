@@ -96,6 +96,10 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
     every non-media file (`.nfo`, extra art, …); those stay visible now.
 
 ### Fixed
+- IMDb GraphQL requests now send IMDb's required `Referer` header. Without it,
+  the endpoint began returning HTTP 403, forcing every rating lookup to OMDb
+  and breaking IMDb original-title lookup; recent titles absent from OMDb were
+  consequently left unrated.
 - `set_folder_tooltip` no longer writes doubled line endings (`\r\r\n`) into
   `desktop.ini` — text-mode newline translation turned each `\r\n` into
   `\r\r\n`. Now writes with `newline=""` and drops blank lines, so existing

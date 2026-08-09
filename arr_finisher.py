@@ -781,6 +781,7 @@ def get_imdb_rating_from_graphql(imdb_id: str) -> str:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/graphql+json, application/json",
+                "Referer": "https://www.imdb.com/",
             },
             json={"query": _IMDB_RATING_QUERY, "variables": {"id": imdb_id}},
             timeout=15,
@@ -817,6 +818,7 @@ def get_imdb_original_title(imdb_id):
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/graphql+json, application/json",
+                "Referer": "https://www.imdb.com/",
             },
             json={"query": _IMDB_ORIGINAL_TITLE_QUERY, "variables": {"id": imdb_id}},
             timeout=15,
