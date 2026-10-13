@@ -96,6 +96,18 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
     every non-media file (`.nfo`, extra art, …); those stay visible now.
 
 ### Fixed
+- **MyDramaList ratings work again — read from MDL directly.** MDL put its site
+  behind a Cloudflare bot check, so kuryana (and plain `requests`) get HTTP 403
+  and the Vercel mirror a 429 checkpoint. `get_mdl_rating` now scrapes
+  `mydramalist.com/search` itself through `curl_cffi` (new dependency), which
+  presents Chrome's TLS fingerprint and is served the page normally; kuryana
+  stays as the fallback. A page that parses to zero results without MDL's "no
+  results" notice counts as an outage, so a markup change can't masquerade as
+  "no match". `--validate` now probes MyDramaList too.
+- A kuryana HTTP 403 is now treated as an outage that keeps the existing
+  `[MDL x]` rating. It was treated as "no match", so every MDL outage silently
+  fell back to IMDb and renamed the whole Korean library to `[IMDb x]`,
+  flipping it back on recovery.
 - IMDb GraphQL requests now send IMDb's required `Referer` header. Without it,
   the endpoint began returning HTTP 403, forcing every rating lookup to OMDb
   and breaking IMDb original-title lookup; recent titles absent from OMDb were

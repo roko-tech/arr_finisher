@@ -4,6 +4,15 @@ import pytest
 import arr_finisher as f
 
 
+@pytest.fixture(autouse=True)
+def no_live_mydramalist(monkeypatch):
+    """Never scrape the real MyDramaList site from unit tests. `_mdl_get`
+    returning None reads as "MDL unreachable", so get_mdl_rating falls through
+    to the (stubbed-per-test) kuryana mirrors exactly as before. Tests of the
+    direct scraper override this with their own fake response."""
+    monkeypatch.setattr(f, "_mdl_get", lambda url: None)
+
+
 # ---------- Rating dispatch ----------
 
 class TestRatingDispatch:
@@ -1752,6 +1761,154 @@ class TestKuryanaMalformedJson:
         self._stub_http(monkeypatch, [("status", 404), ("status", 404)])
         assert f.get_mdl_rating("Nonexistent", year="2024") is None
 
+    def test_403_then_429_raises(self, monkeypatch):
+        # Regression: kuryana relays MDL's Cloudflare block as a 403, and the
+        # Vercel mirror answers its bot checkpoint with a 429. That 403 used to
+        # count as "responsive, no match" -> silent IMDb fallback that renamed
+        # every Korean folder from [MDL x] to [IMDb x] during the outage.
+        self._stub_http(monkeypatch, [("status", 403), ("status", 429)])
+        with pytest.raises(f.ProviderUnavailable):
+            f.get_mdl_rating("Dear X", year="2025")
+
+
+# ---------- MyDramaList scraped directly (primary MDL source) ----------
+
+def _mdl_card(mdl_id, slug, title, meta, score, box_class="box"):
+    """One search-result card, trimmed from a real mydramalist.com/search page."""
+    return f'''<div id="mdl-{mdl_id}" class="{box_class}">
+<div class="box-body"><div class="row">
+<div class="col-xs-3 row-cell film-cover cover"><div class="item">
+<a class="block" href="/{slug}"><img class="img-responsive cover lazy" alt="{title}"/></a>
+</div></div>
+<div class="col-xs-9 row-cell content">
+<div class="ranking pull-right"><span>#2177</span></div>
+<h6 class="text-primary title"><a href="/{slug}">{title}</a>
+<a class="btn simple btn-manage-list" rel="nofollow" data-id="{mdl_id}"><span><i class="far fa-plus"></i></span></a>
+</h6>
+<span class="text-muted">{meta}</span>
+<p><span class="rating"><span class="fill" style="width:81%"></span></span> <span class="p-l-xs score">{score}</span></p>
+<p>Synopsis&#8230;</p>
+</div></div></div></div>
+'''
+
+_MDL_SEARCH_PAGE = (
+    '<html><body><span class="text-muted">6 hours ago</span>'
+    + _mdl_card(688265, "688265-dear-x", "Dear X", "Korean Drama - 2025, 12 episodes", "8.1")
+    + _mdl_card(15510, "15510-lady-ninja-kaede", "Lady Ninja Kaede", "Japanese Movie - 2007", "5.5",
+                box_class="box noa-enabled")
+    + _mdl_card(772393, "772393-maid-of-vengeance", "The King&#39;s Maid",
+                "Taiwanese Drama - TBA, 8 episodes", "")
+    + '<div class="box light">sidebar</div></body></html>'
+)
+
+_MDL_NO_RESULTS_PAGE = '<html><body><p>There are no results matching the query.</p></body></html>'
+
+
+class _FakeMdlResponse:
+    def __init__(self, status_code, text=""):
+        self.status_code = status_code
+        self.text = text
+
+
+class TestParseMdlSearch:
+    def test_parses_cards_into_kuryana_shape(self):
+        assert f._parse_mdl_search(_MDL_SEARCH_PAGE) == [
+            {"slug": "688265-dear-x", "title": "Dear X", "type": "Korean Drama",
+             "year": "2025", "rating": "8.1"},
+            # Extra classes on the card ("box noa-enabled") must not hide it.
+            {"slug": "15510-lady-ninja-kaede", "title": "Lady Ninja Kaede",
+             "type": "Japanese Movie", "year": "2007", "rating": "5.5"},
+            # Unscored, undated (TBA) title; HTML entities unescaped.
+            {"slug": "772393-maid-of-vengeance", "title": "The King's Maid",
+             "type": "Taiwanese Drama", "year": "TBA", "rating": ""},
+        ]
+
+    def test_no_cards_returns_empty(self):
+        assert f._parse_mdl_search(_MDL_NO_RESULTS_PAGE) == []
+
+
+class TestMdlSearchDirect:
+    def _stub(self, monkeypatch, resp):
+        seen = []
+        def fake_get(url):
+            seen.append(url)
+            if isinstance(resp, Exception):
+                raise resp
+            return resp
+        monkeypatch.setattr(f, "_mdl_get", fake_get)
+        return seen
+
+    def test_results_page_parsed(self, monkeypatch):
+        seen = self._stub(monkeypatch, _FakeMdlResponse(200, _MDL_SEARCH_PAGE))
+        dramas = f._mdl_search_direct("Dear X")
+        assert dramas[0]["slug"] == "688265-dear-x"
+        assert seen == ["https://mydramalist.com/search?q=Dear%20X"]
+
+    def test_genuine_no_results_is_empty_list(self, monkeypatch):
+        self._stub(monkeypatch, _FakeMdlResponse(200, _MDL_NO_RESULTS_PAGE))
+        assert f._mdl_search_direct("XXYYZZ") == []
+
+    def test_cloudflare_challenge_is_unavailable(self, monkeypatch):
+        self._stub(monkeypatch, _FakeMdlResponse(403, "<title>Just a moment...</title>"))
+        assert f._mdl_search_direct("Dear X") is None
+
+    def test_unrecognised_200_page_is_unavailable(self, monkeypatch):
+        # A markup change (or a 200 interstitial) parses to zero cards. That
+        # must read as an outage, NOT "no match" — otherwise one MDL redesign
+        # would rebrand the whole Korean library as IMDb.
+        self._stub(monkeypatch, _FakeMdlResponse(200, "<html><body>redesigned</body></html>"))
+        assert f._mdl_search_direct("Dear X") is None
+
+    def test_network_error_is_unavailable(self, monkeypatch):
+        self._stub(monkeypatch, ConnectionError("reset"))
+        assert f._mdl_search_direct("Dear X") is None
+
+    def test_curl_cffi_missing_is_unavailable(self):
+        # Autouse module stub: _mdl_get returns None, as it does without curl_cffi.
+        assert f._mdl_search_direct("Dear X") is None
+
+
+class TestGetMdlRatingSources:
+    def _kuryana(self, monkeypatch, status, body=None):
+        calls = []
+        def fake_get(url, timeout=15):
+            calls.append(url)
+            class _R:
+                status_code = status
+                def json(self_):
+                    return body or {}
+            return _R()
+        monkeypatch.setattr(f, "http", lambda: type("S", (), {"get": staticmethod(fake_get)})())
+        return calls
+
+    def test_direct_match_wins_without_kuryana(self, monkeypatch):
+        monkeypatch.setattr(f, "_mdl_get", lambda url: _FakeMdlResponse(200, _MDL_SEARCH_PAGE))
+        calls = self._kuryana(monkeypatch, 403)
+        assert f.get_mdl_rating("Dear X", year="2025") == ("8.1", "MDL")
+        assert calls == []
+        assert f._mdl_url_cache[f._provider_cache_key("Dear X", "2025")] == \
+            "https://mydramalist.com/688265-dear-x"
+
+    def test_direct_blocked_falls_back_to_kuryana(self, monkeypatch):
+        monkeypatch.setattr(f, "_mdl_get", lambda url: _FakeMdlResponse(403))
+        self._kuryana(monkeypatch, 200, {"results": {"dramas": [
+            {"title": "Dear X", "year": "2025", "type": "Korean Drama",
+             "rating": "8.0", "slug": "688265-dear-x"}]}})
+        assert f.get_mdl_rating("Dear X", year="2025") == ("8.0", "MDL")
+
+    def test_direct_no_results_with_kuryana_down_is_a_miss(self, monkeypatch):
+        # MDL itself answered "no results" — a real miss, so return None (IMDb
+        # fallback) rather than ProviderUnavailable, even though kuryana is down.
+        monkeypatch.setattr(f, "_mdl_get", lambda url: _FakeMdlResponse(200, _MDL_NO_RESULTS_PAGE))
+        self._kuryana(monkeypatch, 403)
+        assert f.get_mdl_rating("XXYYZZ", year="2025") is None
+
+    def test_everything_blocked_raises(self, monkeypatch):
+        monkeypatch.setattr(f, "_mdl_get", lambda url: _FakeMdlResponse(403))
+        self._kuryana(monkeypatch, 403)
+        with pytest.raises(f.ProviderUnavailable):
+            f.get_mdl_rating("Dear X", year="2025")
+
 
 # ---------- MED-2: regenerate_shortcuts tiebreaker preserves classification ----------
 
@@ -2364,6 +2521,7 @@ class TestValidateConfigReturnCode:
         monkeypatch.setattr(f, "http",
                             lambda: type("S", (), {"get": staticmethod(lambda *a, **k: _R()),
                                                    "post": staticmethod(lambda *a, **k: _R())})())
+        monkeypatch.setattr(f, "_mdl_get", lambda url: _R())
 
     def test_all_healthy_returns_zero(self, monkeypatch):
         self._stub_healthy(monkeypatch)

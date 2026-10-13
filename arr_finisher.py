@@ -11,6 +11,7 @@ import json
 import logging
 import unicodedata
 import ctypes
+import html
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from urllib.parse import quote
@@ -134,7 +135,9 @@ SONARR_API_KEY = _require_env("SONARR_API_KEY")
 # required for the Explorer hover tooltip (plot summary).
 OMDB_API_KEY = _require_env("OMDB_API_KEY")
 
-# Kuryana = unofficial MyDramaList API. Two mirrors for failover.
+# MyDramaList ratings are scraped from MDL's own search page first (see
+# _mdl_search_direct). Kuryana = unofficial MyDramaList API, the fallback;
+# two mirrors for failover.
 KURYANA_BASE_URLS = [
     _require_env("KURYANA_BASE_URL") or "https://kuryana.tbdh.app",
     "https://kuryana.vercel.app",
@@ -954,35 +957,104 @@ def _rating_cache_set(imdb_id, rating, source):
     }
     _rating_cache_dirty_keys.add(imdb_id)
 
+# One card per result on mydramalist.com/search, e.g.
+#   <div id="mdl-688265" class="box"> ... <h6 class="text-primary title">
+#   <a href="/688265-dear-x">Dear X</a> ... <span class="text-muted">Korean
+#   Drama - 2025, 12 episodes</span> ... <span class="p-l-xs score">8.1</span>
+_MDL_CARD_SPLIT_RE = re.compile(r'<div id="mdl-\d+" class="box[" ]')
+_MDL_CARD_LINK_RE  = re.compile(r'<h6 class="text-primary title"><a href="/([^"]+)">([^<]+)</a>')
+_MDL_CARD_META_RE  = re.compile(r'<span class="text-muted">([^<]+?) - ([^,<]+)')
+_MDL_CARD_SCORE_RE = re.compile(r'class="p-l-xs score">([\d.]*)<')
+
+def _parse_mdl_search(page):
+    """Parse MDL search-results HTML into kuryana-shaped dicts
+    ({slug, title, type, year, rating}). Unscored titles get rating ''."""
+    dramas = []
+    for card in _MDL_CARD_SPLIT_RE.split(page)[1:]:
+        link = _MDL_CARD_LINK_RE.search(card)
+        meta = _MDL_CARD_META_RE.search(card)
+        if not (link and meta):
+            continue
+        score = _MDL_CARD_SCORE_RE.search(card)
+        dramas.append({
+            "slug": link.group(1),
+            "title": html.unescape(link.group(2)).strip(),
+            "type": meta.group(1).strip(),
+            "year": meta.group(2).strip(),
+            "rating": score.group(1) if score else "",
+        })
+    return dramas
+
+def _mdl_get(url):
+    """GET a mydramalist.com page with a real browser's TLS fingerprint.
+    MDL's Cloudflare answers python-requests (and kuryana's servers) with a
+    403 "Just a moment..." challenge; curl_cffi impersonating Chrome is served
+    the page normally. Returns None when curl_cffi isn't installed."""
+    try:
+        from curl_cffi import requests as cffi_requests
+    except ImportError:
+        return None
+    return cffi_requests.get(url, impersonate="chrome", timeout=15)
+
+def _mdl_search_direct(query):
+    """Search MyDramaList itself. Returns kuryana-shaped dicts ([] when MDL
+    genuinely has no match), or None when MDL can't be read — Cloudflare
+    block, 429/5xx, network error, curl_cffi missing, or an unrecognised page."""
+    try:
+        r = _mdl_get(f"https://mydramalist.com/search?q={quote(query)}")
+    except Exception as e:
+        log_err(f"MyDramaList search failed: {e}")
+        return None
+    if r is None or r.status_code != 200:
+        return None
+    dramas = _parse_mdl_search(r.text)
+    if not dramas and "no results matching" not in r.text:
+        # Zero cards but no "no results" notice: the markup changed or this is
+        # an interstitial. Treat as an outage, not a miss — a miss would fall
+        # back to IMDb and rename every Korean folder.
+        return None
+    return dramas
+
+def _kuryana_search(base, query):
+    """Search one kuryana mirror. Same contract as _mdl_search_direct: a list
+    of dramas ([] = responsive, no match) or None for a transient outage.
+    Malformed JSON raises ValueError, which get_mdl_rating treats as an outage."""
+    r = http().get(f"{base}/search/q/{quote(query)}", timeout=15)
+    # 403: kuryana relays MDL's Cloudflare block — an outage, not a miss.
+    if r.status_code in (403, 429, 500, 502, 503, 504):
+        return None
+    if r.status_code != 200:
+        return []  # non-transient (e.g. 404): kuryana is responsive
+    data = r.json() or {}
+    return (data.get("results") or {}).get("dramas") or []
+
 def get_mdl_rating(title: str, year=None):
     """
-    Query kuryana (unofficial MDL API) and return (rating_str, 'MDL') or None.
+    Search MyDramaList (directly, then via the kuryana mirrors) and return
+    (rating_str, 'MDL') or None.
     Requires a confident match: year must match OR title similarity >= 0.85.
 
-    Raises ProviderUnavailable if ALL kuryana mirrors fail with transient
-    errors (5xx, 429, timeout, network) — so the caller can keep the existing
-    rating instead of falling back to IMDb. Returns None when at least one
-    mirror responded but no confident match was found.
+    Raises ProviderUnavailable if ALL sources fail with transient errors
+    (Cloudflare block, 5xx, 429, timeout, network) — so the caller can keep
+    the existing rating instead of falling back to IMDb. Returns None when at
+    least one source responded but no confident match was found.
     """
     if not title:
         return None
     clean = re.sub(r'\s*\(\d{4}\)\s*$', '', title).strip()
     if not clean:
         return None
-    query = quote(clean)
 
-    all_unavailable = True  # flips to False only on a successfully-parsed response
-    for base in KURYANA_BASE_URLS:
+    sources = [("mydramalist.com", lambda: _mdl_search_direct(clean))]
+    sources += [(base, lambda b=base: _kuryana_search(b, clean)) for base in KURYANA_BASE_URLS]
+
+    all_unavailable = True  # flips to False only when a source gives a real answer
+    for name, search in sources:
         try:
-            r = http().get(f"{base}/search/q/{query}", timeout=15)
-            if r.status_code in (429, 500, 502, 503, 504):
-                continue  # try next mirror, keep all_unavailable=True
-            if r.status_code != 200:
-                all_unavailable = False  # non-200 non-transient: kuryana is responsive
-                continue
-            data = r.json() or {}  # malformed JSON raises ValueError → caught below
-            all_unavailable = False  # successful parse: mirror is responsive
-            dramas = (data.get("results") or {}).get("dramas") or []
+            dramas = search()
+            if dramas is None:
+                continue  # transient outage: try the next source, keep all_unavailable=True
+            all_unavailable = False
             if not dramas:
                 continue
 
@@ -1036,11 +1108,11 @@ def get_mdl_rating(title: str, year=None):
             # transient outage (network error, malformed JSON, unexpected shape
             # raising TypeError/AttributeError). Better to keep the existing
             # rating than to silently fall back to IMDb on weird input.
-            log_err(f"Kuryana lookup at {base} failed: {e}")
+            log_err(f"MDL lookup via {name} failed: {e}")
             continue  # keep all_unavailable=True so we raise at the end
 
     if all_unavailable:
-        raise ProviderUnavailable("All kuryana mirrors unavailable")
+        raise ProviderUnavailable("MyDramaList and all kuryana mirrors unavailable")
     return None
 
 def _normalize_for_match(s):
@@ -2797,6 +2869,17 @@ def validate_config():
                 fail(f"http  OMDb rejected request: {body.get('Error') or 'unknown error'}")
     except Exception as e:
         fail(f"http  OMDb unreachable: {_redact(e)}")
+    # MyDramaList itself — primary MDL source; needs curl_cffi to pass Cloudflare.
+    try:
+        r = _mdl_get("https://mydramalist.com/search?q=reverse")
+        if r is None:
+            fail("module  curl_cffi missing — MDL ratings rely on kuryana alone (pip install curl_cffi)")
+        elif r.status_code == 200:
+            ok(f"http  MyDramaList reachable ({r.status_code})")
+        else:
+            fail(f"http  MyDramaList returned {r.status_code}")
+    except Exception as e:
+        fail(f"http  MyDramaList unreachable: {_redact(e)}")
     probe_any("Kuryana", [f"{u}/search/q/reverse" for u in KURYANA_BASE_URLS])
     if MAL_CLIENT_ID:
         probe("MAL API", f"{MAL_API_BASE_URL}/anime/52991?fields=mean",

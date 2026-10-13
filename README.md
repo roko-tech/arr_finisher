@@ -37,7 +37,7 @@ Then in Sonarr/Radarr: **Settings → Connect → Custom Script**, point at
 
 ### Rating source auto-detection
 
-- **Korean** content → [MyDramaList](https://mydramalist.com) (via the unofficial [kuryana](https://github.com/tbdsux/kuryana) API)
+- **Korean** content → [MyDramaList](https://mydramalist.com), read straight from MDL's search page (via `curl_cffi`, which presents a real browser's TLS fingerprint so MDL's Cloudflare check lets it through). Falls back to the unofficial [kuryana](https://github.com/tbdsux/kuryana) API.
 - **Anime** → [MyAnimeList](https://myanimelist.net). The anime is resolved to a MAL id **deterministically by ID** — Sonarr's TVDB id / Radarr's TMDB id → MAL id via the [Fribb/anime-lists](https://github.com/Fribb/anime-lists) cross-map (cached locally) — then the live `mean` is read from MAL's official API. Falls back to MAL's own title search when the ID isn't in the map, and to [AniList](https://anilist.co)'s live score when MAL has none.
 - **Everything else** → IMDb. Primary: IMDb's public GraphQL endpoint (live ratings, no API key). Fallback: [OMDb](https://www.omdbapi.com) — used when GraphQL is unreachable, and for the plot-summary tooltip.
 
@@ -73,6 +73,7 @@ ignored — only `Download` events trigger the work above.
 - Windows (`pywin32` is used to create `.lnk` shortcut files; folder icons use Windows shell APIs)
 - Python 3.8+
 - `Pillow` (installed via `requirements.txt`) — builds the `folder.ico`; no external tool needed
+- `curl_cffi` (installed via `requirements.txt`) — fetches MyDramaList ratings; without it MDL ratings depend on kuryana alone
 
 **Install the script:**
 
@@ -250,13 +251,14 @@ python arr_finisher.py --verbose                                   # include DEB
   [OK ] http  Radarr reachable (200)
   [OK ] http  IMDb GraphQL reachable
   [OK ] http  OMDb reachable (200)
+  [OK ] http  MyDramaList reachable (200)
   [OK ] http  Kuryana reachable (200)
   [OK ] http  MAL API reachable (200)
   [OK ] http  AniList reachable
   [OK ] http  SubDL reachable (200)
   [OK ] http  OpenSubtitles reachable (200)
 
-16 passed, 0 failed
+17 passed, 0 failed
 ```
 
 ### Sort the library by rating in Explorer
