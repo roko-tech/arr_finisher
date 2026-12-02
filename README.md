@@ -39,7 +39,7 @@ Then in Sonarr/Radarr: **Settings → Connect → Custom Script**, point at
 
 - **Korean** content → [MyDramaList](https://mydramalist.com), read straight from MDL's search page (via `curl_cffi`, which presents a real browser's TLS fingerprint so MDL's Cloudflare check lets it through). Falls back to the unofficial [kuryana](https://github.com/tbdsux/kuryana) API.
 - **Anime** → [MyAnimeList](https://myanimelist.net). The anime is resolved to a MAL id **deterministically by ID** — Sonarr's TVDB id / Radarr's TMDB id → MAL id via the [Fribb/anime-lists](https://github.com/Fribb/anime-lists) cross-map (cached locally) — then the live `mean` is read from MAL's official API. Falls back to MAL's own title search when the ID isn't in the map, and to [AniList](https://anilist.co)'s live score when MAL has none.
-- **Everything else** → IMDb. Primary: IMDb's public GraphQL endpoint (live ratings, no API key). Fallback: [OMDb](https://www.omdbapi.com) — used when GraphQL is unreachable, and for the plot-summary tooltip.
+- **Everything else** → IMDb. Three tiers: (1) IMDb's GraphQL endpoint (live ratings, no API key); (2) IMDb's [official ratings file](https://developer.imdb.com/non-commercial-datasets/) (regenerated daily, kept in `.imdb_ratings.tsv.gz`); (3) [OMDb](https://www.omdbapi.com) — used for titles not covered by either, and for the plot-summary tooltip.
 
 For non-anime, a title-similarity + year filter rejects bad fuzzy matches, so you
 don't accidentally end up with the wrong rating for "Bones (2005)" vs some other
@@ -101,7 +101,7 @@ variables override the file.
 
 | Key | What it's for |
 |---|---|
-| `OMDB_API_KEY` | Free key from [omdbapi.com](https://www.omdbapi.com/apikey.aspx). Needed for the plot-summary tooltip, and as the IMDb-rating fallback when IMDb's GraphQL endpoint is unreachable |
+| `OMDB_API_KEY` | Free key from [omdbapi.com](https://www.omdbapi.com/apikey.aspx). Needed for the plot-summary tooltip, and as the third-tier IMDb-rating fallback |
 | `SONARR_API_KEY` | Sonarr → Settings → General → API Key. Required if you'll trigger from Sonarr |
 | `RADARR_API_KEY` | Radarr → Settings → General → API Key. Required if you'll trigger from Radarr |
 
@@ -121,7 +121,8 @@ variables override the file.
 | `FRIBB_ANIME_LIST_URL` | Fribb `anime-list-full.json` | The TVDB/TMDB/IMDb→MAL cross-map, downloaded once and cached in `.anime_map_cache.json`. Override only to self-host/mirror |
 | `ARR_FINISHER_ANIME_MAP_TTL_DAYS` | `7` | How long the cached anime ID map stays fresh before it's re-downloaded |
 | `ANILIST_API_URL` | `https://graphql.anilist.co` | Keyless anime-score fallback (queried by MAL id). Override only to self-host |
-| `IMDB_GRAPHQL_URL` | `https://caching.graphql.imdb.com/` | Override if IMDb ever moves the endpoint |
+| `IMDB_RATINGS_URL` | `https://datasets.imdbws.com/title.ratings.tsv.gz` | IMDb's daily ratings file (second tier). Override only to mirror it |
+| `IMDB_GRAPHQL_URL` | `https://caching.graphql.imdb.com/` | IMDb GraphQL (live ratings + anime original titles). Override if IMDb ever moves it |
 | `ARR_FINISHER_LOG_LEVEL` | `INFO` | Set to `DEBUG` for permanently-verbose logs |
 | `ARR_FINISHER_LOG_DIR` | repo dir | Where to write `arr_finisher.log` (falls back to `%TEMP%`) |
 | `ARR_FINISHER_RATING_CACHE_TTL_DAYS` | `7` | How long a rating stays fresh before sweep re-fetches it |
@@ -250,6 +251,7 @@ python arr_finisher.py --verbose                                   # include DEB
   [OK ] http  Sonarr reachable (200)
   [OK ] http  Radarr reachable (200)
   [OK ] http  IMDb GraphQL reachable
+  [OK ] http  IMDb ratings file available
   [OK ] http  OMDb reachable (200)
   [OK ] http  MyDramaList reachable (200)
   [OK ] http  Kuryana reachable (200)
@@ -258,7 +260,7 @@ python arr_finisher.py --verbose                                   # include DEB
   [OK ] http  SubDL reachable (200)
   [OK ] http  OpenSubtitles reachable (200)
 
-17 passed, 0 failed
+19 passed, 0 failed
 ```
 
 ### Sort the library by rating in Explorer
@@ -305,6 +307,7 @@ Sonarr / Radarr instances are healthy when the sweep runs.
 |---|---|
 | `arr_finisher.log` | Rotating log (1 MB × 3 backups). Relocate with `ARR_FINISHER_LOG_DIR` |
 | `.rating_cache.json` | Per-IMDb-ID "last checked" timestamps + last known rating. Powers the sweep TTL |
+| `.imdb_ratings.tsv.gz` | Local copy of IMDb's ratings file (~9 MB). Checked for a newer copy every 12 hours; safe to delete |
 | `.rollbacks.log` | Append-only journal of rename rollbacks. Rare but worth grepping for `FAIL` |
 | `arr_finisher_setup.txt` | Sidecar that appears only when critical config is missing. Auto-deleted when fixed |
 
@@ -337,7 +340,8 @@ See [CHANGELOG.md](CHANGELOG.md) for the version history.
 - **[maforget/Folder-Icon-Creator](https://github.com/maforget/Folder-Icon-Creator)** — the folder-icon generator this whole project is built around. Its icon-creation logic is now reimplemented natively in Python (Pillow + the shell APIs it reverse-engineered to), but none of this exists without it.
 - **[kuryana](https://github.com/tbdsux/kuryana)** — unofficial MyDramaList API.
 - **[MyAnimeList API](https://myanimelist.net/apiconfig/references/api/v2)** — live anime scores. **[Fribb/anime-lists](https://github.com/Fribb/anime-lists)** (built on [manami-project](https://github.com/manami-project/anime-offline-database) + [Anime-Lists](https://github.com/Anime-Lists/anime-lists)) — the TVDB/TMDB/IMDb→MAL id cross-map. **[AniList](https://anilist.co)** — keyless score fallback.
-- **[OMDb](https://www.omdbapi.com)** — ratings + plot summaries.
+- **[IMDb non-commercial datasets](https://developer.imdb.com/non-commercial-datasets/)** — daily IMDb ratings file (`title.ratings.tsv.gz`, second-tier source), for personal and non-commercial use. Information courtesy of IMDb (https://www.imdb.com).
+- **[OMDb](https://www.omdbapi.com)** — third-tier ratings fallback + plot summaries.
 - **[SubDL](https://subdl.com)** and **[OpenSubtitles](https://www.opensubtitles.com)** — direct subtitle URL resolution for the combined Subtitle shortcut.
 - Sites linked from the generated shortcuts: **[IMDb](https://www.imdb.com)**, **[Letterboxd](https://letterboxd.com)**, **[Trakt](https://trakt.tv)**, **[Simkl](https://simkl.com)**, **[Subsource](https://subsource.net)**.
 

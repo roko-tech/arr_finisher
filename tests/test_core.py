@@ -1,5 +1,5 @@
 """Core behavior tests for arr_finisher."""
-import os, threading, time
+import gzip, os, threading, time
 import pytest
 import arr_finisher as f
 
@@ -11,6 +11,16 @@ def no_live_mydramalist(monkeypatch):
     to the (stubbed-per-test) kuryana mirrors exactly as before. Tests of the
     direct scraper override this with their own fake response."""
     monkeypatch.setattr(f, "_mdl_get", lambda url: None)
+
+
+@pytest.fixture(autouse=True)
+def no_live_imdb_ratings(monkeypatch, tmp_path):
+    """Never download IMDb's ratings file from unit tests, or write it into the
+    script directory. An empty in-memory copy reads as "title not in the file",
+    so get_imdb_rating falls through to the (stubbed-per-test) OMDb path. Tests
+    of the file itself reset _imdb_ratings_blob to None."""
+    monkeypatch.setattr(f, "IMDB_RATINGS_PATH", str(tmp_path / ".imdb_ratings.tsv.gz"))
+    monkeypatch.setattr(f, "_imdb_ratings_blob", b"")
 
 
 # ---------- Rating dispatch ----------
@@ -1171,7 +1181,114 @@ class TestSetupHelp:
         assert "RADARR_API_KEY" not in names
 
 
-# ---------- IMDb GraphQL (primary rating source) ----------
+# ---------- IMDb ratings file (primary rating source) ----------
+
+def _ratings_gz(rows):
+    """A gzipped title.ratings.tsv with the given (tconst, rating, votes) rows."""
+    body = "tconst\taverageRating\tnumVotes\n" + "".join(
+        f"{t}\t{r}\t{v}\n" for t, r, v in rows)
+    return gzip.compress(body.encode("utf-8"))
+
+
+class _FakeDownload:
+    """Stand-in for f.http() serving GETs of the ratings file."""
+    def __init__(self, status=200, content=b""):
+        self.calls = []
+        self._status = status
+        self._content = content
+    def __call__(self):
+        return self
+    def get(self, url, headers=None, timeout=None, stream=False):
+        self.calls.append({"url": url, "headers": headers or {}})
+        outer = self
+        class _Resp:
+            status_code = outer._status
+            def iter_content(self_, size):
+                yield outer._content
+        return _Resp()
+
+
+class TestImdbRatingsFile:
+    ROWS = [("tt0000001", "5.7", "2100"), ("tt10", "7.0", "5"),
+            ("tt28535715", "6.5", "12157")]
+
+    @pytest.fixture
+    def path(self, monkeypatch):
+        monkeypatch.setattr(f, "_imdb_ratings_blob", None)   # undo the autouse stub
+        return f.IMDB_RATINGS_PATH
+
+    def _write(self, path, rows, age_hours=0):
+        with open(path, "wb") as fh:
+            fh.write(_ratings_gz(rows))
+        when = time.time() - age_hours * 3600
+        os.utime(path, (when, when))
+
+    def test_fresh_file_used_without_download(self, path, monkeypatch):
+        self._write(path, self.ROWS, age_hours=1)
+        client = _FakeDownload(status=500)
+        monkeypatch.setattr(f, "http", client)
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"
+        assert f.get_imdb_rating_from_dataset("tt0000001") == "5.7"   # first row
+        assert client.calls == []
+
+    def test_id_match_is_exact(self, path):
+        self._write(path, self.ROWS)
+        assert f.get_imdb_rating_from_dataset("tt10") == "7.0"
+        assert f.get_imdb_rating_from_dataset("tt1") == "N/A"
+
+    def test_missing_file_is_downloaded(self, path, monkeypatch):
+        client = _FakeDownload(status=200, content=_ratings_gz(self.ROWS))
+        monkeypatch.setattr(f, "http", client)
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"
+        assert os.path.exists(path)
+        assert client.calls[0]["url"] == f.IMDB_RATINGS_URL
+        assert "If-Modified-Since" not in client.calls[0]["headers"]
+
+    def test_stale_file_unchanged_on_server_is_kept(self, path, monkeypatch):
+        self._write(path, self.ROWS, age_hours=30)
+        client = _FakeDownload(status=304)
+        monkeypatch.setattr(f, "http", client)
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"
+        assert "If-Modified-Since" in client.calls[0]["headers"]
+        # TTL clock restarted, so the next process doesn't ask again.
+        assert time.time() - os.path.getmtime(path) < 60
+
+    def test_stale_file_replaced_by_newer_one(self, path, monkeypatch):
+        self._write(path, [("tt28535715", "6.4", "11000")], age_hours=30)
+        monkeypatch.setattr(f, "http", _FakeDownload(
+            status=200, content=_ratings_gz([("tt28535715", "6.5", "12157")])))
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"
+        f._imdb_ratings_blob = None
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"   # on disk too
+
+    def test_failed_download_uses_stale_file(self, path, monkeypatch):
+        self._write(path, self.ROWS, age_hours=30)
+        monkeypatch.setattr(f, "http", _FakeDownload(status=503))
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"
+
+    def test_corrupt_download_keeps_old_file(self, path, monkeypatch):
+        self._write(path, self.ROWS, age_hours=30)
+        monkeypatch.setattr(f, "http", _FakeDownload(status=200, content=b"<html>"))
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"
+        leftovers = [n for n in os.listdir(os.path.dirname(path)) if n.endswith(".tmp")]
+        assert leftovers == []
+
+    def test_no_file_and_no_download_returns_na(self, path, monkeypatch):
+        monkeypatch.setattr(f, "http", _FakeDownload(status=503))
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "N/A"
+
+    def test_file_read_once_per_process(self, path):
+        self._write(path, self.ROWS)
+        assert f.get_imdb_rating_from_dataset("tt28535715") == "6.5"
+        os.remove(path)
+        assert f.get_imdb_rating_from_dataset("tt0000001") == "5.7"
+
+    def test_empty_imdb_id_returns_na(self, path):
+        assert f.get_imdb_rating_from_dataset("") == "N/A"
+        assert f.get_imdb_rating_from_dataset(None) == "N/A"
+
+
+# ---------- IMDb GraphQL (original title) ----------
 
 class _FakeHttp:
     """Minimal stand-in for f.http() — captures the last POST and returns
@@ -1196,47 +1313,8 @@ class _FakeHttp:
         return _Resp()
 
 
-class TestGraphQLRating:
-    def test_sends_imdb_referer(self, monkeypatch):
-        body = {"data": {"title": {"ratingsSummary": {"aggregateRating": 8.3}}}}
-        client = _FakeHttp(status=200, body=body)
-        monkeypatch.setattr(f, "http", client)
-
-        assert f.get_imdb_rating_from_graphql("tt12042730") == "8.3"
-        assert client.last["headers"]["Referer"] == "https://www.imdb.com/"
-
-    def test_returns_formatted_rating(self, monkeypatch):
-        body = {"data": {"title": {"ratingsSummary": {"aggregateRating": 8.3}}}}
-        monkeypatch.setattr(f, "http", _FakeHttp(status=200, body=body))
-        assert f.get_imdb_rating_from_graphql("tt12042730") == "8.3"
-
-    def test_handles_integer_rating(self, monkeypatch):
-        # IMDb sometimes returns ints (e.g. 9 for a perfect score)
-        body = {"data": {"title": {"ratingsSummary": {"aggregateRating": 9}}}}
-        monkeypatch.setattr(f, "http", _FakeHttp(status=200, body=body))
-        assert f.get_imdb_rating_from_graphql("tt0111161") == "9.0"
-
-    def test_missing_aggregateRating_returns_na(self, monkeypatch):
-        body = {"data": {"title": {"ratingsSummary": {}}}}
-        monkeypatch.setattr(f, "http", _FakeHttp(status=200, body=body))
-        assert f.get_imdb_rating_from_graphql("tt9999999") == "N/A"
-
-    def test_missing_title_returns_na(self, monkeypatch):
-        body = {"data": {"title": None}}
-        monkeypatch.setattr(f, "http", _FakeHttp(status=200, body=body))
-        assert f.get_imdb_rating_from_graphql("tt0000000") == "N/A"
-
-    def test_http_error_returns_na(self, monkeypatch):
-        monkeypatch.setattr(f, "http", _FakeHttp(status=500, body={}))
-        assert f.get_imdb_rating_from_graphql("tt1") == "N/A"
-
-    def test_empty_imdb_id_returns_na(self):
-        assert f.get_imdb_rating_from_graphql("") == "N/A"
-        assert f.get_imdb_rating_from_graphql(None) == "N/A"
-
-
 class TestGraphQLOriginalTitle:
-    def test_sends_imdb_referer(self, monkeypatch):
+    def test_sends_client_name_header(self, monkeypatch):
         body = {"data": {"title": {
             "titleText": {"text": "Daemons of the Shadow Realm"},
             "originalTitleText": {"text": "Yomi no Tsugai"},
@@ -1245,24 +1323,62 @@ class TestGraphQLOriginalTitle:
         monkeypatch.setattr(f, "http", client)
 
         assert f.get_imdb_original_title("tt28506314") == "Yomi no Tsugai"
-        assert client.last["headers"]["Referer"] == "https://www.imdb.com/"
+        assert client.last["headers"]["x-imdb-client-name"] == "imdb-web-next-localized"
+
+    def test_refusal_logs_status_code(self, monkeypatch):
+        errors = []
+        monkeypatch.setattr(f, "http", _FakeHttp(status=403, body={}))
+        monkeypatch.setattr(f, "log_err", errors.append)
+        assert f.get_imdb_original_title("tt28506314") == ""
+        assert errors == ["IMDb original-title request refused: HTTP 403"]
+
+
+class TestGraphQLRating:
+    def test_sends_client_name_header(self, monkeypatch):
+        body = {"data": {"title": {"ratingsSummary": {"aggregateRating": 9.3}}}}
+        client = _FakeHttp(status=200, body=body)
+        monkeypatch.setattr(f, "http", client)
+
+        assert f.get_imdb_rating_from_graphql("tt0111161") == "9.3"
+        assert client.last["headers"]["x-imdb-client-name"] == "imdb-web-next-localized"
+
+    def test_null_rating_returns_na(self, monkeypatch):
+        body = {"data": {"title": {"ratingsSummary": {"aggregateRating": None}}}}
+        monkeypatch.setattr(f, "http", _FakeHttp(status=200, body=body))
+        assert f.get_imdb_rating_from_graphql("tt999") == "N/A"
+
+    def test_403_returns_na(self, monkeypatch):
+        errors = []
+        monkeypatch.setattr(f, "http", _FakeHttp(status=403, body={}))
+        monkeypatch.setattr(f, "log_err", errors.append)
+        assert f.get_imdb_rating_from_graphql("tt0111161") == "N/A"
+        assert any("403" in e for e in errors)
 
 
 class TestGetImdbRating:
-    """get_imdb_rating: GraphQL first, OMDb fallback."""
+    """get_imdb_rating: GraphQL first, then ratings file, then OMDb."""
 
-    def test_prefers_graphql_over_omdb(self, monkeypatch):
-        monkeypatch.setattr(f, "get_imdb_rating_from_graphql", lambda _id: "8.5")
+    def test_prefers_graphql(self, monkeypatch):
+        monkeypatch.setattr(f, "get_imdb_rating_from_graphql", lambda _id: "9.3")
+        monkeypatch.setattr(f, "get_imdb_rating_from_dataset", lambda _id: "9.2")
+        monkeypatch.setattr(f, "get_imdb_rating_from_omdb", lambda _id: "9.0")
+        assert f.get_imdb_rating("tt1") == "9.3"
+
+    def test_falls_back_to_dataset_when_graphql_misses(self, monkeypatch):
+        monkeypatch.setattr(f, "get_imdb_rating_from_graphql", lambda _id: "N/A")
+        monkeypatch.setattr(f, "get_imdb_rating_from_dataset", lambda _id: "8.5")
         monkeypatch.setattr(f, "get_imdb_rating_from_omdb", lambda _id: "7.0")
         assert f.get_imdb_rating("tt1") == "8.5"
 
-    def test_falls_back_to_omdb_when_graphql_misses(self, monkeypatch):
+    def test_falls_back_to_omdb_when_both_miss(self, monkeypatch):
         monkeypatch.setattr(f, "get_imdb_rating_from_graphql", lambda _id: "N/A")
+        monkeypatch.setattr(f, "get_imdb_rating_from_dataset", lambda _id: "N/A")
         monkeypatch.setattr(f, "get_imdb_rating_from_omdb", lambda _id: "7.0")
         assert f.get_imdb_rating("tt1") == "7.0"
 
-    def test_both_miss_returns_na(self, monkeypatch):
+    def test_all_miss_returns_na(self, monkeypatch):
         monkeypatch.setattr(f, "get_imdb_rating_from_graphql", lambda _id: "N/A")
+        monkeypatch.setattr(f, "get_imdb_rating_from_dataset", lambda _id: "N/A")
         monkeypatch.setattr(f, "get_imdb_rating_from_omdb", lambda _id: "N/A")
         assert f.get_imdb_rating("tt1") == "N/A"
 
@@ -2512,6 +2628,7 @@ class TestValidateConfigReturnCode:
         monkeypatch.setattr(f, "HAS_WIN32COM", True)
         monkeypatch.setattr(f, "_pillow_available", lambda: True)
         monkeypatch.setattr(f, "get_imdb_rating_from_graphql", lambda _id: "9.0")
+        monkeypatch.setattr(f, "get_imdb_rating_from_dataset", lambda _id: "9.0")
 
         class _R:
             status_code = 200

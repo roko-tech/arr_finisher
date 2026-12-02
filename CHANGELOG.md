@@ -96,6 +96,21 @@ All notable changes to arr_finisher are listed here. Versions follow [SemVer](ht
     every non-media file (`.nfo`, extra art, …); those stay visible now.
 
 ### Fixed
+- **IMDb ratings: three-tier fallback chain (GraphQL → ratings file → OMDb).**
+  IMDb's AWS WAF now blocks GraphQL requests missing the `x-imdb-client-name`
+  header (tightened from Referer-only after 2026-08-09). All GraphQL calls now
+  send `x-imdb-client-name: imdb-web-next-localized` via shared
+  `_IMDB_GRAPHQL_HEADERS`, restoring live ratings. A new second tier reads
+  IMDb's non-commercial `title.ratings.tsv.gz` (`get_imdb_rating_from_dataset`):
+  kept in `.imdb_ratings.tsv.gz`, re-checked every 12 hours with a conditional
+  GET (HTTP 304 when unchanged), swapped in only after it decompresses cleanly,
+  and read once per process (~0.1 s load, ~3 ms per lookup). If IMDb tightens
+  the WAF again, ratings degrade to day-old (dataset) rather than OMDb N/A.
+  New env var `IMDB_RATINGS_URL`; `--validate` checks both GraphQL and the
+  ratings file.
+- `get_imdb_original_title` (anime original titles for the Twitter shortcut)
+  now uses the same `x-imdb-client-name` header, fixing the 403 that had
+  silently broken it since 2026-11-19.
 - **MyDramaList ratings work again — read from MDL directly.** MDL put its site
   behind a Cloudflare bot check, so kuryana (and plain `requests`) get HTTP 403
   and the Vercel mirror a 429 checkpoint. `get_mdl_rating` now scrapes

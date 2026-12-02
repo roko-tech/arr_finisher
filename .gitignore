@@ -14,6 +14,8 @@ __pycache__/
 *.log.[0-9]*
 .rating_cache.json
 .anime_map_cache.json
+.imdb_ratings.tsv.gz
+.imdb_ratings.tsv.gz.*.tmp
 arr_finisher_setup.txt
 
 # User scratch
